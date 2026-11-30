@@ -1,33 +1,28 @@
-import appleTv from "./appleTv/index.js";
-import netflix from "./netflix/index.js";
-import primeVideo from "./primeVideo/index.js";
-import imdb from "./imdb/index.js";
-
 export default function getServices() {
   return [
     {
       name: "APPLE_TV",
       friendlyName: "Apple TV",
       domain: "tv.apple.com",
-      func: appleTv,
+      func: async (args) => (await import("./appleTv/index.js")).default(args),
     },
     {
       name: "PRIME_VIDEO",
       friendlyName: "Prime Video",
       domain: "primevideo.com",
-      func: primeVideo,
+      func: async (args) => (await import("./primeVideo/index.js")).default(args),
     },
     {
       name: "NETFLIX",
       friendlyName: "Netflix",
       domain: "netflix.com",
-      func: netflix,
+      func: async (args) => (await import("./netflix/index.js")).default(args),
     },
     {
       name: "IMDB",
       friendlyName: "IMDb",
       domain: "imdb.com",
-      func: imdb,
+      func: async (args) => (await import("./imdb/index.js")).default(args),
     },
   ];
 }

@@ -71,6 +71,10 @@ importers:
       uuid:
         specifier: ^9.0.1
         version: 9.0.1
+    optionalDependencies:
+      '@ffprobe-installer/linux-x64':
+        specifier: 5.2.0
+        version: 5.2.0
 
 packages:
 

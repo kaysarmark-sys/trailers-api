@@ -9,7 +9,9 @@ const options = {
       description:
         "A API that downloads movie and tv shows trailers in high resolution from services like Netflix, Apple TV, Prime Video and more",
     },
-    servers: [{ url: process.env.BASE_URL }],
+    servers: [{ url: process.env.BASE_URL || "/" }],
+    components: { securitySchemes: { trailerApiKey: { type: "http", scheme: "bearer" } } },
+    security: [{ trailerApiKey: [] }],
   },
   apis: ["./src/**/*.js"],
 };

@@ -37,5 +37,8 @@
   "engines": {
     "node": "24.x"
   },
-  "packageManager": "pnpm@11.25.0"
+  "packageManager": "pnpm@11.25.0",
+  "optionalDependencies": {
+    "@ffprobe-installer/linux-x64": "5.2.0"
+  }
 }
