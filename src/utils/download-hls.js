@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { GLOBAL_TEMP_FOLDER } from "../constants.js";
 import downloadFile from "./download-file.js";
 import m3u8Parser from 'm3u8-parser';
 import compareLang from "./compre-lang.js";
@@ -9,7 +8,7 @@ import { logPercent, log } from "./log.js";
 import { all as allLangs } from 'locale-codes';
 
 export default async function downloadHls({ url, outPath, lang }) {
-    const tempDir = fs.mkdtempSync(path.join(GLOBAL_TEMP_FOLDER, 'download-hls-'));
+    const tempDir = fs.mkdtempSync(path.join(path.dirname(outPath), 'download-hls-'));
 
     const masterPlaylistPath = path.join(tempDir, 'playlist.m3u8');
     await downloadFile({
@@ -76,7 +75,7 @@ async function handleMasterPlaylist({ playlist, outPath, lang, audios, subtitles
             continue;
         }
 
-        const tempSubtitleFolder = fs.mkdtempSync(path.join(GLOBAL_TEMP_FOLDER, 'download-hls-subtitle-'));
+        const tempSubtitleFolder = fs.mkdtempSync(path.join(path.dirname(outPath), 'download-hls-subtitle-'));
         const subtitlePath = await handlePlaylist({ playlist: subtitle, folderPath: tempSubtitleFolder });
         await handleSubtitle({ subtitlePath });
         const locate = new Intl.Locale(subtitle.language);
@@ -98,7 +97,7 @@ async function handleMasterPlaylist({ playlist, outPath, lang, audios, subtitles
             continue;
         }
 
-        const tempAudioFolder = fs.mkdtempSync(path.join(GLOBAL_TEMP_FOLDER, 'download-hls-audio-'));
+        const tempAudioFolder = fs.mkdtempSync(path.join(path.dirname(outPath), 'download-hls-audio-'));
         const audioPath = await handlePlaylist({ playlist: audio, folderPath: tempAudioFolder });
 
         downloadedAudios.push({
@@ -111,7 +110,7 @@ async function handleMasterPlaylist({ playlist, outPath, lang, audios, subtitles
         throw new Error('No audio tracks found');
     }
 
-    const tempVideoFolder = fs.mkdtempSync(path.join(GLOBAL_TEMP_FOLDER, 'download-hls-video-'));
+    const tempVideoFolder = fs.mkdtempSync(path.join(path.dirname(outPath), 'download-hls-video-'));
     const videoPath = await handlePlaylist({ playlist, folderPath: tempVideoFolder });
 
     await new Promise((resolve, reject) => {

@@ -1,0 +1,4 @@
+allowBuilds:
+  ffmpeg-static: true
+  "@ffprobe-installer/darwin-arm64": true
+  "@scarf/scarf": false

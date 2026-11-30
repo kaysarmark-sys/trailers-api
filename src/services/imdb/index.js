@@ -35,7 +35,7 @@ export default async function imdb({
   }
 
   if (onTrailerFound) {
-    onTrailerFound(trailerPage);
+    await onTrailerFound(trailerPage);
   }
 
   const text = await imdbClient.get(trailerPage);

@@ -1,6 +1,7 @@
 import ffmpeg from 'fluent-ffmpeg';
 import ffmpegPath from 'ffmpeg-static';
-import { path as FfprobePath } from 'ffprobe-static';
+import ffprobe from '@ffprobe-installer/ffprobe';
+const FfprobePath = ffprobe.path;
 
 ffmpeg.setFfmpegPath(ffmpegPath);
 ffmpeg.setFfprobePath(FfprobePath);

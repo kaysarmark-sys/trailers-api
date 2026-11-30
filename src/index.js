@@ -1,32 +1,59 @@
 import "dotenv/config.js";
-import "./check-process.js";
 import express from "express";
-import { promise as fastq } from "fastq";
 import cors from "cors";
 import getServices from "./services/index.js";
-import worker from "./worker.js";
-import {
-  CONCURRENCY,
-  PROCESS_STATUS,
-  GLOBAL_TEMP_FOLDER,
-} from "./constants.js";
-import { log } from "./utils/log.js";
+import { timingSafeEqual } from "node:crypto";
+import { PROCESS_STATUS } from "./constants.js";
 import findProcess from "./db/find-process.js";
 import swaggerUi from "swagger-ui-express";
 import specs from "./swagger.js";
-import db from "./db/index.js";
+import db, { ensureDatabase } from "./db/index.js";
 import { processSchema, trailersSchema } from "./db/schema.js";
-import continueProcess from "./continue-process.js";
-import { countDistinct, desc, eq } from "drizzle-orm";
+import { enqueueProcess } from "./queue.js";
+import { and, desc, eq, sql } from "drizzle-orm";
 
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: "16kb" }));
 app.use(cors("*"));
+app.get("/health", async (_req, res) => {
+  const configured = Boolean(process.env.TRAILER_API_KEY && process.env.BLOB_READ_WRITE_TOKEN);
+  if (!configured || !db) return res.status(503).json({ status: "not_configured" });
+  try {
+    await ensureDatabase();
+    await db.execute(sql`SELECT 1`);
+    return res.json({ status: "ok" });
+  } catch (error) {
+    console.error("Health check failed", error.code ?? error.name);
+    return res.status(503).json({ status: "database_unavailable" });
+  }
+});
 app.use("/docs", swaggerUi.serve, swaggerUi.setup(specs));
 
-const queue = fastq(worker, CONCURRENCY);
+app.use(["/process", "/trailers/feed"], (req, res, next) => {
+  const key = process.env.TRAILER_API_KEY;
+  if (!key) return res.status(503).json({ message: "Trailer API is not configured" });
+  const expected = Buffer.from(`Bearer ${key}`);
+  const actual = Buffer.from(req.headers.authorization ?? "");
+  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
+    return res.status(401).json({ message: "Authorization required" });
+  }
+  return Promise.resolve().then(ensureDatabase).then(() => next(), next);
+});
 
-continueProcess(queue);
+const route = (handler) => (req, res, next) => Promise.resolve(handler(req, res)).catch(next);
+function validCallback(callbackUrl) {
+  return callbackUrl == null || (typeof callbackUrl === "string" && callbackUrl.startsWith("https://")
+    && callbackUrl === process.env.TRAILER_CALLBACK_URL);
+}
+
+async function submitProcess(res, process) {
+  try {
+    await enqueueProcess(process.id);
+  } catch (error) {
+    console.error("Queue publication deferred for", process.id, error.code ?? error.name);
+  }
+  return res.status(201).json({ processId: process.id });
+}
 
 /**
  * @swagger
@@ -99,14 +126,15 @@ continueProcess(queue);
  *                   items:
  *                     type: string
  */
-app.post("/process", async (req, res) => {
+app.post("/process", route(async (req, res) => {
   let { serviceName, name, year, lang, callbackUrl, fullAudioTracks } =
-    req.body;
+    req.body ?? {};
 
   try {
-    if (!name || !year) {
+    year = Number(year);
+    if (typeof name !== "string" || !name.trim() || name.length > 250 || !Number.isInteger(year) || year < 1888 || year > 2100 || !validCallback(callbackUrl)) {
       return res.status(400).json({
-        message: `Missing parameters: name=${name}, year=${year}`,
+        message: "Invalid name, year, or callback URL",
       });
     }
 
@@ -150,29 +178,12 @@ app.post("/process", async (req, res) => {
       .returning();
     const process = processes[0];
 
-    queue.push({
-      name,
-      year: String(year),
-      processId: process.id,
-      services,
-      lang,
-      fullAudioTracks: fullAudioTracks ? 1 : 0,
-    });
-
-    res.status(201).json({
-      processId: process.id,
-    });
+    return submitProcess(res, process);
   } catch (error) {
-    log({
-      type: "ERROR",
-      message: `Failed to add to queue: ${error.message}`,
-      level: "normal",
-    });
-    return res.status(500).json({
-      message: "Failed to add to queue",
-    });
+    console.error("Failed to add to queue", error.code ?? error.name);
+    return res.status(500).json({ message: "Failed to add to queue" });
   }
-});
+}));
 
 /**
  * @swagger
@@ -238,27 +249,25 @@ app.post("/process", async (req, res) => {
  *                   items:
  *                     type: string
  */
-app.post("/process/by-trailer-page", async (req, res) => {
-  let { trailerPage, lang, callbackUrl, fullAudioTracks } = req.body;
+app.post("/process/by-trailer-page", route(async (req, res) => {
+  let { trailerPage, lang, callbackUrl, fullAudioTracks } = req.body ?? {};
 
   if (!lang) {
     lang = "en-US";
   }
 
-  if (!trailerPage) {
-    return res.status(400).json({
-      message: "Missing parameters: trailerPage",
-    });
+  let url;
+  try {
+    url = new URL(trailerPage);
+  } catch {
+    return res.status(400).json({ message: "Invalid trailer page URL" });
+  }
+  if (url.protocol !== "https:" || url.username || url.password || url.port || !validCallback(callbackUrl)) {
+    return res.status(400).json({ message: "Invalid trailer page or callback URL" });
   }
 
-  if (!trailerPage.startsWith("https://")) {
-    return res.status(400).json({
-      message: "Invalid parameters: trailerPage",
-    });
-  }
-
-  const service = getServices().find((service) =>
-    new URL(trailerPage).hostname.includes(service.domain)
+  const service = getServices().find(({ domain }) =>
+    url.hostname === domain || url.hostname === `www.${domain}`
   );
 
   if (!service) {
@@ -288,20 +297,8 @@ app.post("/process/by-trailer-page", async (req, res) => {
     .returning();
   const process = processes[0];
 
-  queue.push({
-    name: null,
-    year: null,
-    processId: process.id,
-    services: [service],
-    trailerPage,
-    lang,
-    fullAudioTracks: fullAudioTracks ? 1 : 0,
-  });
-
-  res.status(201).json({
-    processId: process.id,
-  });
-});
+  return submitProcess(res, process);
+}));
 
 /**
  * @swagger
@@ -397,7 +394,7 @@ app.post("/process/by-trailer-page", async (req, res) => {
  *                 message:
  *                   type: string
  */
-app.get("/process/:processId", async (req, res) => {
+app.get("/process/:processId", route(async (req, res) => {
   const { processId } = req.params;
   const process = await findProcess(processId);
 
@@ -408,7 +405,7 @@ app.get("/process/:processId", async (req, res) => {
   }
 
   res.json(process);
-});
+}));
 
 /**
  * @swagger
@@ -502,42 +499,30 @@ app.get("/process/:processId", async (req, res) => {
  *                         updatedAt:
  *                           type: string
  */
-app.get("/trailers/feed", async (req, res) => {
-  const limit = Number(req.query.limit) || 10;
-  const page = Number(req.query.page) || 1;
-
-  const trailers = await db
-    .select()
+app.get("/trailers/feed", route(async (req, res) => {
+  const limit = Math.min(100, Math.max(1, Math.trunc(Number(req.query.limit) || 10)));
+  const page = Math.min(10_000, Math.max(1, Math.trunc(Number(req.query.page) || 1)));
+  const done = and(eq(processSchema.isCompleted, 1), eq(processSchema.status, PROCESS_STATUS.DONE));
+  const ids = db.selectDistinctOn([processSchema.trailerPage], { id: trailersSchema.id })
     .from(trailersSchema)
     .innerJoin(processSchema, eq(trailersSchema.processId, processSchema.id))
-    .where(eq(processSchema.isCompleted, 1))
-    .where(eq(processSchema.status, PROCESS_STATUS.DONE))
-    .groupBy(processSchema.trailerPage)
-    .orderBy(desc(trailersSchema.createdAt))
-    .limit(limit)
-    .offset(limit * (page - 1));
-
-  const items = trailers.map(({ trailers, process }) => ({
-    ...trailers,
-    process,
-  }));
-
-  const total = await db
-    .select({ count: countDistinct(processSchema.trailerPage) })
-    .from(trailersSchema)
-    .innerJoin(processSchema, eq(trailersSchema.processId, processSchema.id))
-    .where(eq(processSchema.isCompleted, 1))
-    .where(eq(processSchema.status, PROCESS_STATUS.DONE));
-
-  const totalCount = total[0].count;
-  const hasNextPage = totalCount > page * limit;
-
+    .where(done)
+    .orderBy(processSchema.trailerPage, desc(trailersSchema.createdAt), desc(trailersSchema.id))
+    .as("latest");
+  const [trailers, [total]] = await Promise.all([
+    db.select({ trailers: trailersSchema, process: processSchema })
+      .from(trailersSchema).innerJoin(ids, eq(ids.id, trailersSchema.id))
+      .innerJoin(processSchema, eq(trailersSchema.processId, processSchema.id))
+      .orderBy(desc(trailersSchema.createdAt), desc(trailersSchema.id))
+      .limit(limit).offset(limit * (page - 1)),
+    db.select({ count: sql`count(*)::int` }).from(ids),
+  ]);
   res.json({
-    items,
-    nextPageCursor: hasNextPage ? page + 1 : null,
-    total: totalCount,
+    items: trailers.map(({ trailers, process }) => ({ ...trailers, process })),
+    nextPageCursor: total.count > page * limit ? page + 1 : null,
+    total: total.count,
   });
-});
+}));
 
 /**
  * @swagger
@@ -597,11 +582,9 @@ app.get("/", (req, res) => {
   res.redirect("/docs");
 });
 
-const PORT = Number(process.env.PORT || "3000");
-app.listen(PORT, () => {
-  log({
-    type: "INFO",
-    message: `Server started on port ${PORT} | Temp Folder: ${GLOBAL_TEMP_FOLDER}`,
-    level: "important",
-  });
+app.use((error, _req, res, _next) => {
+  console.error("Trailer API request failed", error.code ?? error.name);
+  res.status(error.status === 400 ? 400 : 503).json({ message: "The request could not be processed" });
 });
+
+export default app;

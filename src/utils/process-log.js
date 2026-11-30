@@ -3,95 +3,35 @@ import { PROCESS_STATUS } from "../constants.js";
 import findProcess from "../db/find-process.js";
 import db from "../db/index.js";
 import { processSchema } from "../db/schema.js";
-import { log } from "./log.js";
 
-const endedStatuses = [PROCESS_STATUS.DONE, PROCESS_STATUS.ERROR, PROCESS_STATUS.NO_TRAILERS, PROCESS_STATUS.CANCELLED];
+const completed = new Set([PROCESS_STATUS.DONE, PROCESS_STATUS.ERROR, PROCESS_STATUS.NO_TRAILERS, PROCESS_STATUS.CANCELLED]);
 
-export default async function processLog({ id, status, description, callbackUrl, trailerPage }) {
-    const oldProcess = await findProcess(id);
+export default async function processLog({ id, status, description, trailerPage }) {
+  const old = await findProcess(id);
+  if (!old || old.isCompleted) return;
 
-    if (!oldProcess) {
-        log({
-            type: 'ERROR',
-            message: `Failed to find the process: ${id}`,
-            level: 'normal'
-        });
-        return
-    }
+  await db.update(processSchema).set({
+    status,
+    statusDetails: description ?? old.statusDetails,
+    isCompleted: completed.has(status) ? 1 : 0,
+    trailerPage: trailerPage ?? old.trailerPage,
+    updatedAt: new Date(),
+  }).where(eq(processSchema.id, id));
 
-    const isCompleted = endedStatuses.includes(status) ? 1 : 0;
+  if (!old.callbackUrl || old.callbackUrl !== process.env.TRAILER_CALLBACK_URL || status === old.status) return;
 
-    log({
-        type: 'INFO',
-        message: `| ${id} | ${status} | ${description} | completed: ${isCompleted ? 'true' : 'false'}`,
-        level: 'normal'
+  let callbackError = null;
+  try {
+    const response = await fetch(old.callbackUrl, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(5000),
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(await findProcess(id)),
     });
-
-    await db
-        .update(processSchema)
-        .set({
-            callbackUrl: callbackUrl || oldProcess.callbackUrl,
-            isCompleted,
-            status,
-            statusDetails: description || oldProcess.statusDetails,
-            trailerPage: trailerPage || oldProcess.trailerPage,
-            updatedAt: new Date()
-        })
-        .where(eq(processSchema.id, id));
-
-    const updatedProcess = await findProcess(id);
-
-    if (updatedProcess.callbackUrl && oldProcess.status !== updatedProcess.status) {
-        fetch(updatedProcess.callbackUrl, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify(updatedProcess)
-        })
-            .then(async (response) => {
-                if (!response.ok) {
-                    log({
-                        type: 'ERROR',
-                        message: `Failed to send callback: ${response.statusText}`,
-                        level: 'normal'
-                    });
-                    await db
-                        .update(processSchema)
-                        .set({
-                            callbackError: response.statusText,
-                            updatedAt: new Date()
-                        })
-                } else {
-                    log({
-                        type: 'INFO',
-                        message: `Callback sent`,
-                        level: 'normal'
-                    });
-
-                    if (oldProcess.callbackError) {
-                        await db
-                            .update(processSchema)
-                            .set({
-                                callbackError: null,
-                                updatedAt: new Date()
-                            })
-                    }
-                }
-            })
-            .catch(async (error) => {
-                log({
-                    type: 'ERROR',
-                    message: `Failed to send callback: ${error.message}`,
-                    level: 'normal'
-                })
-
-                await db
-                    .update(processSchema)
-                    .set({
-                        callbackError: error.message,
-                        updatedAt: new Date()
-                    })
-            })
-    }
+    if (!response.ok) callbackError = `HTTP ${response.status}`;
+  } catch {
+    callbackError = "Callback request failed";
+  }
+  await db.update(processSchema).set({ callbackError }).where(eq(processSchema.id, id));
 }

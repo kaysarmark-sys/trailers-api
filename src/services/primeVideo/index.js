@@ -5,7 +5,6 @@ import path from "node:path";
 import fs from "node:fs";
 import { load as loadCheerio } from "cheerio";
 import downloadFile from "../../utils/download-file.js";
-import { GLOBAL_TEMP_FOLDER } from "../../constants.js";
 import ffmpeg from "../../utils/ffmpeg.js";
 import compareLang from "../../utils/compre-lang.js";
 import subtitleXmlToVtt from "../../utils/subtitle-xml-to-vtt.js";
@@ -126,7 +125,7 @@ export default async function primeVideo({
     }
 
     if (onTrailerFound) {
-      onTrailerFound(trailerPage);
+      await onTrailerFound(trailerPage);
     }
 
     const { data: rawPrimeVideoPage } = await axios.get(trailerPage, {
@@ -208,7 +207,7 @@ export default async function primeVideo({
 
     const subtitles = [];
     for (const subtitleUrl of subtitleUrls) {
-      const tempPath = path.join(GLOBAL_TEMP_FOLDER, `${Date.now()}.vtt`);
+      const tempPath = path.join(outPath, `${Date.now()}.vtt`);
       await downloadFile({
         url: subtitleUrl.url,
         path: tempPath,
@@ -324,7 +323,7 @@ export default async function primeVideo({
 
     const videoUrl = path.join(baseUrl, videoPath);
     const tempDir = fs.mkdtempSync(
-      path.join(GLOBAL_TEMP_FOLDER, "prime-video-")
+      path.join(outPath, "prime-video-")
     );
     const videoTempPath = path.join(tempDir, `${Date.now()}-video.mp4`);
 

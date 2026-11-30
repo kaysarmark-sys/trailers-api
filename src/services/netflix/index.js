@@ -4,7 +4,6 @@ import path from "node:path";
 import slug from "slug";
 import { log, logPercent } from "../../utils/log.js";
 import ffmpeg from "../../utils/ffmpeg.js";
-import { GLOBAL_TEMP_FOLDER } from "../../constants.js";
 import normalizeText from "../../utils/normalizeText.js";
 import google from "../../google.js";
 import compareLang from "../../utils/compre-lang.js";
@@ -64,7 +63,7 @@ export default async function netflix({
     }
 
     if (onTrailerFound) {
-      onTrailerFound(trailerPage);
+      await onTrailerFound(trailerPage);
     }
 
     const { data: netflixPage, headers: netflixHeaders } = await axios.get(
@@ -103,7 +102,7 @@ export default async function netflix({
     }
 
     const downloadedVideos = [];
-    const tempDir = fs.mkdtempSync(path.join(GLOBAL_TEMP_FOLDER, "netflix-"));
+    const tempDir = fs.mkdtempSync(path.join(outPath, "netflix-"));
 
     for (let i = 0; i < trailers.length; i++) {
       log({

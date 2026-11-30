@@ -138,7 +138,7 @@ export default async function appleTv({
     }
 
     if (onTrailerFound) {
-      onTrailerFound(trailerPage);
+      await onTrailerFound(trailerPage);
     }
 
     const url = new URL(trailerPage);

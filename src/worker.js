@@ -1,6 +1,8 @@
 import path from "path";
 import fs from "node:fs";
-import { GLOBAL_TEMP_FOLDER, PROCESS_STATUS } from "./constants.js";
+import { tmpdir } from "node:os";
+import { eq } from "drizzle-orm";
+import { PROCESS_STATUS } from "./constants.js";
 import processLog from "./utils/process-log.js";
 import { log } from "./utils/log.js";
 import { uploadFile } from "./upload-file.js";
@@ -19,15 +21,13 @@ export default async function worker({
   lang,
   fullAudioTracks,
 }) {
+  const outPath = await fs.promises.mkdtemp(path.join(tmpdir(), "trailers-"));
   try {
     await processLog({
       id: processId,
       status: PROCESS_STATUS.PROCESSING,
       description: "Process was started",
     });
-
-    const outPath = path.join(GLOBAL_TEMP_FOLDER, processId);
-    fs.mkdirSync(outPath, { recursive: true });
 
     await processLog({
       id: processId,
@@ -48,15 +48,17 @@ export default async function worker({
               serviceResult: [],
               trailerPage: null,
             }) - 1;
+          const servicePath = path.join(outPath, service.name);
+          await fs.promises.mkdir(servicePath);
           const serviceTrailers = await service.func({
             name,
             year,
-            outPath,
+            outPath: servicePath,
             trailerPage,
             lang,
             fullAudioTracks,
             onTrailerFound: async (foundTrailerPage) => {
-              processLog({
+              await processLog({
                 id: processId,
                 status: PROCESS_STATUS.TRYING_TO_DOWNLOAD,
                 description: `Trying to download the trailers from: ${service.name}`,
@@ -95,6 +97,8 @@ export default async function worker({
         serviceResult.serviceResult.length &&
         serviceResult.serviceResult.every((t) => t.langs.length)
     );
+
+    if (!servicesResultsWithTrailers.length && errors.length) throw errors[0];
 
     if (!servicesResultsWithTrailers.length) {
       await processLog({
@@ -142,86 +146,38 @@ export default async function worker({
         .join(", ")}`,
     });
 
-    for (const trailer of trailers) {
-      log({
-        type: "INFO",
-        message: `| ${processId} | uploading: ${trailer.title}`,
-      });
-
-      log({
-        type: "INFO",
-        message: `| ${processId} | extracting thumbnail`,
-      });
-      const thumbnailUrl = await extractThumbnail(trailer.path);
-
-      log({
-        type: "INFO",
-        message: `| ${processId} | thumbnail: ${thumbnailUrl}`,
-      });
-
-      log({
-        type: "INFO",
-        message: `| ${processId} | uploading: ${trailer.title}`,
-      });
-
-      const url = await uploadFile(trailer.path);
-      const [createdTrailer] = await db
-        .insert(trailersSchema)
-        .values({
-          processId,
-          url,
-          thumbnailUrl,
-          title: trailer.title,
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        })
-        .returning();
-
-      log({
-        type: "INFO",
-        message: `| ${processId} | uploaded: ${trailer.title}`,
-      });
-
-      log({
-        type: "INFO",
-        message: `| ${processId} | uploading: ${trailer.subtitles.length} subtitles`,
-      });
-
-      for (const subtitle of trailer.subtitles) {
-        const subtitleUrl = await uploadFile(subtitle.path);
-
-        await db.insert(subtitlesSchema).values({
-          language: subtitle.language,
-          trailerId: createdTrailer.id,
-          url: subtitleUrl,
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        });
+    const assets = [];
+    for (const [index, trailer] of trailers.entries()) {
+      const prefix = `trailers/${processId}/${index}`;
+      const thumbnailUrl = await extractThumbnail(trailer.path, outPath, `${prefix}/thumbnail.jpg`);
+      const url = await uploadFile(trailer.path, `${prefix}/trailer${path.extname(trailer.path)}`);
+      const subtitles = [];
+      for (const [track, subtitle] of trailer.subtitles.entries()) {
+        const subtitleUrl = await uploadFile(subtitle.path, `${prefix}/subtitle-${track}${path.extname(subtitle.path)}`);
+        subtitles.push({ language: subtitle.language, url: subtitleUrl });
       }
-
-      log({
-        type: "INFO",
-        message: `| ${processId} | uploaded: ${trailer.subtitles.length} subtitles`,
-      });
+      assets.push({ title: trailer.title, thumbnailUrl, url, subtitles });
     }
+
+    await db.transaction(async (tx) => {
+      await tx.delete(trailersSchema).where(eq(trailersSchema.processId, processId));
+      for (const { subtitles, ...trailer } of assets) {
+        const [created] = await tx.insert(trailersSchema).values({
+          ...trailer, processId, updatedAt: new Date(),
+        }).returning();
+        if (subtitles.length) await tx.insert(subtitlesSchema).values(subtitles.map((track) => ({
+          ...track, trailerId: created.id, updatedAt: new Date(),
+        })));
+      }
+    });
 
     await processLog({
       id: processId,
       status: PROCESS_STATUS.DONE,
       description: "Process completed",
     });
-  } catch (error) {
-    console.log(error);
-    log({
-      type: "ERROR",
-      message: `Failed to process: ${error.message || "unknown error"}`,
-      level: "normal",
-    });
-    await processLog({
-      id: processId,
-      status: PROCESS_STATUS.ERROR,
-      description: `Failed to process: ${error.message}`,
-    });
+  } finally {
+    await fs.promises.rm(outPath, { recursive: true, force: true });
   }
 }
 

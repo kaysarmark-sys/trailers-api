@@ -1,0 +1,44 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "installCommand": "pnpm install --frozen-lockfile",
+  "regions": [
+    "iad1"
+  ],
+  "functions": {
+    "api/index.js": {
+      "maxDuration": 30,
+      "includeFiles": "src/index.js"
+    },
+    "api/worker.js": {
+      "maxDuration": 300,
+      "includeFiles": "node_modules/**/{ffmpeg,ffprobe}",
+      "experimentalTriggers": [
+        {
+          "type": "queue/v2beta",
+          "topic": "trailer-downloads"
+        }
+      ]
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/",
+      "destination": "/api"
+    },
+    {
+      "source": "/:path(docs|process|trailers|services|all-status|health)",
+      "destination": "/api"
+    },
+    {
+      "source": "/:path(docs|process|trailers)/:rest*",
+      "destination": "/api"
+    }
+  ],
+  "crons": [
+    {
+      "path": "/api/recover",
+      "schedule": "0 5 * * *"
+    }
+  ]
+}
