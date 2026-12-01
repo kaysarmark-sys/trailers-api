@@ -4,6 +4,8 @@ import path from "node:path";
 import downloadFile from "../../utils/download-file.js";
 import { matchesSeason } from "../season.js";
 import { log } from "../../utils/log.js";
+import ffmpeg from "../../utils/ffmpeg.js";
+import { canonicalImdbVideoPage, imdbSyndicationPage, imdbVideoId } from "./pages.js";
 
 const imdbClient = axios.create({
   timeout: 8_000,
@@ -48,12 +50,14 @@ export default async function imdb({
     return false;
   }
 
-  if (onTrailerFound) {
-    await onTrailerFound(trailerPage);
+  const directPage = canonicalImdbVideoPage(trailerPage, season);
+  await onTrailerFound?.(directPage ?? trailerPage);
+  if (directPage) {
+    const trailer = await downloadVideoPage({ url: directPage, outPath: path.join(outPath, "trailer-1.mp4"), i: 0, season });
+    return trailer ? [{ ...trailer, subtitles: [] }] : false;
   }
 
-  const text = await imdbClient.get(trailerPage);
-  const $ = loadCheerio(text.data);
+  const $ = await fetchImdbPage(trailerPage);
   const nextData = $("script#__NEXT_DATA__").text();
   const json = nextData ? JSON.parse(nextData) : null;
   const videos = json?.props?.pageProps?.contentData?.categories
@@ -114,44 +118,78 @@ export default async function imdb({
 }
 
 async function downloadVideoPage({ url, outPath, i, season }) {
-  const text = await imdbClient.get(url);
-  const $ = loadCheerio(text.data);
-  const nextData = $("script#__NEXT_DATA__").text();
-  const json = nextData ? JSON.parse(nextData) : null;
-  const video = json?.props?.pageProps?.videoPlaybackData?.video;
+  let pageError;
+  let video;
+  try {
+    const $ = await fetchImdbPage(url);
+    const nextData = $("script#__NEXT_DATA__").text();
+    const json = nextData ? JSON.parse(nextData) : null;
+    video = json?.props?.pageProps?.videoPlaybackData?.video;
+  } catch (error) {
+    pageError = error;
+  }
 
-  if (!video) return false;
-  const title = video.name?.value;
-  if (season != null && !matchesSeason(title, season) && !matchesSeason(video.description?.value, season)) return false;
+  const title = video?.name?.value;
+  if (video && season != null && !matchesSeason(title, season) && !matchesSeason(video.description?.value, season)) return false;
+  const sources = (video?.playbackURLs ?? []).filter((source) =>
+    source.videoMimeType !== "M3U8" && /^https:\/\//i.test(source.url ?? ""));
+  const quality = (source) => Number.parseInt(source.displayName?.value, 10) || 0;
+  const best = sources.sort((a, b) => quality(b) - quality(a))[0];
+  if (best) {
+    try {
+      await downloadFile({ url: best.url, path: outPath, timeout: 20_000 });
+      return { title: title || `Trailer ${i + 1}`, path: outPath };
+    } catch (error) {
+      pageError = error;
+    }
+  }
 
-  const playbackURLs = video?.playbackURLs
-    .filter((url) => url.videoMimeType !== "M3U8")
-    .map((url) => ({
-      ...url,
-      displayName: {
-        ...url.displayName,
-        value: isNaN(url.displayName.value.replace("p", ""))
-          ? undefined
-          : Number(url.displayName.value.replace("p", "")),
-      },
-    }))
-    .filter((url) => url.displayName?.value);
+  const clip = imdbVideoId(new URL(url));
+  const syndicated = await imdbPublishedVideo(clip);
+  if (!syndicated) {
+    if (pageError) throw pageError;
+    return false;
+  }
+  if (season != null && !matchesSeason(syndicated.title, season)) return false;
 
-  if (!playbackURLs || !playbackURLs.length) return false;
-
-  const bestQuality = playbackURLs.sort(
-    (a, b) => b.displayName.value - a.displayName.value
-  )[0];
-
-  if (!bestQuality) return false;
-
-  const videoUrl = bestQuality.url;
-  if (!videoUrl) return false;
-
-  await downloadFile({
-    url: videoUrl,
-    path: outPath,
+  await new Promise((resolve, reject) => {
+    ffmpeg(syndicated.url, { timeout: 75 })
+      .inputOptions(["-rw_timeout", "12000000"])
+      .outputOptions(["-map", "0:v:0", "-map", "0:a:0", "-c", "copy", "-metadata:s:a:0", "language=eng",
+        "-t", "180", "-movflags", "+faststart"])
+      .on("end", resolve)
+      .on("error", reject)
+      .save(outPath);
   });
+  return { title: syndicated.title, path: outPath };
+}
 
-  return { title: title || `Trailer ${i + 1}`, path: outPath };
+async function fetchImdbPage(url) {
+  const { data, status } = await imdbClient.get(url);
+  if (status === 202 || typeof data !== "string" || !data.trim()) {
+    throw new Error(`IMDb did not return video metadata (HTTP ${status})`);
+  }
+  return loadCheerio(data);
+}
+
+async function imdbPublishedVideo(clip) {
+  const partnerPage = imdbSyndicationPage(clip);
+  if (!partnerPage) return null;
+  const { data } = await imdbClient.get(partnerPage, { maxRedirects: 0 });
+  const $ = loadCheerio(data);
+  const canonical = $('link[rel="canonical"]').attr("href");
+  if (!canonical || imdbVideoId(new URL(canonical)) !== clip) return null;
+
+  const metadata = $('script[type="application/ld+json"]').toArray().flatMap((entry) => {
+    try { return [JSON.parse($(entry).text())]; } catch { return []; }
+  });
+  const article = metadata.find((entry) => entry?.["@type"] === "NewsArticle");
+  if (article?.creator?.name?.toUpperCase() !== "IMDB" || article.creator.url !== "https://www.imdb.com/") return null;
+  const video = metadata.find((entry) => entry?.["@type"] === "VideoObject");
+  if (!video?.contentUrl || typeof video.name !== "string" || !video.name.trim()) return null;
+
+  const asset = new URL(video.contentUrl);
+  if (asset.origin !== "https://video.media.yql.yahoo.com" ||
+      !/^\/v1\/video\/sapi\/hlsstreams\/[\da-f-]+\.m3u8$/i.test(asset.pathname)) return null;
+  return { title: video.name, url: asset.href };
 }

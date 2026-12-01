@@ -11,6 +11,7 @@ import db, { ensureDatabase } from "./db/index.js";
 import { processSchema, trailersSchema } from "./db/schema.js";
 import { enqueueProcess } from "./queue.js";
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { canonicalImdbVideoPage } from "./services/imdb/pages.js";
 
 const app = express();
 app.use(express.json({ limit: "16kb" }));
@@ -305,7 +306,7 @@ app.post("/process/by-trailer-page", route(async (req, res) => {
 
   const appleId = service.name === "APPLE_TV" ? url.pathname.split("/").filter(Boolean).at(-1) : null;
   const appleCatalogId = appleId?.match(/^umc\.cmc\.[a-z0-9]{22,25}$/)?.[0];
-  const page = url.href;
+  const page = (service.name === "IMDB" ? canonicalImdbVideoPage(url.href, season) : null) ?? url.href;
   const [process, created] = await db.transaction(async (tx) => {
     if (!callbackUrl && !fullAudioTracks) {
       const key = JSON.stringify([service.name, appleCatalogId ?? page, season ?? null, lang]);
