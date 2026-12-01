@@ -13,6 +13,7 @@ import { enqueueProcess } from "./queue.js";
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { canonicalImdbVideoPage } from "./services/imdb/pages.js";
 import { isPreviewService, resolvePreview } from "./services/preview.js";
+import { imdbPreview } from "./services/imdb/preview.js";
 
 const app = express();
 app.use(express.json({ limit: "16kb" }));
@@ -49,17 +50,26 @@ app.use(["/process", "/trailers/feed"], (_req, _res, next) => Promise.resolve().
 const route = (handler) => (req, res, next) => Promise.resolve(handler(req, res)).catch(next);
 
 app.post("/trailers/preview", route(async (req, res) => {
-  const { service, trailerPage, season, name, year, fallback = false } = req.body ?? {};
+  const { service, trailerPage, season, name, year, fallback = false, unscoped = false } = req.body ?? {};
   if (typeof service !== "string" || !isPreviewService(service) ||
       (season != null && (!Number.isInteger(season) || season < 1 || season > 999)) ||
       (name != null && (typeof name !== "string" || name.length > 250)) ||
       (year != null && (!Number.isInteger(year) || year < 1888 || year > 2100)) ||
       (trailerPage != null && typeof trailerPage !== "string") ||
-      typeof fallback !== "boolean" || (fallback && !(season > 1))) return res.status(400).json({ message: "Invalid preview request" });
+      typeof fallback !== "boolean" || (fallback && !(season > 1)) ||
+      typeof unscoped !== "boolean" || (unscoped && fallback)) return res.status(400).json({ message: "Invalid preview request" });
   res.set("Cache-Control", "no-store");
   if (service !== "IMDB") return res.json({ season: season ?? null, clips: [] });
   try {
-    const clips = await resolvePreview({ service, trailerPage, season, name, year, fallback });
+    let page;
+    if (unscoped && trailerPage) {
+      const url = new URL(trailerPage);
+      if (url.protocol === "https:" && ["www.imdb.com", "imdb.com"].includes(url.hostname) &&
+          !url.username && !url.password && !url.port) page = url.href;
+    }
+    const clips = unscoped
+      ? (await imdbPreview({ trailerPage: page, season, name, year, unscoped })).slice(0, 3)
+      : await resolvePreview({ service, trailerPage, season, name, year, fallback });
     return res.json({ season: season ?? null, clips });
   } catch (error) {
     console.warn("Preview source unavailable", service, error.response?.status ?? error.code ?? error.name);
