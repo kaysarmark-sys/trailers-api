@@ -9,7 +9,7 @@
   "functions": {
     "api/index.js": {
       "maxDuration": 30,
-      "includeFiles": "src/index.js"
+      "includeFiles": "{src/index.js,node_modules/swagger-ui-dist/{swagger-ui.css,swagger-ui-bundle.js,swagger-ui-standalone-preset.js,favicon-*.png}}"
     },
     "api/worker.js": {
       "maxDuration": 300,
