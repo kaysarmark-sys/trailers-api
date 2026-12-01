@@ -116,6 +116,7 @@ export default async function appleTv({
 
   try {
     if (!trailerPage) {
+      if (!process.env.GOOGLE_SEARCH_API_KEY || !process.env.GOOGLE_SEARCH_ENGINE_ID) return false;
       log({
         type: "INFO",
         message: `Apple TV | Searching for Apple TV page on Google`,

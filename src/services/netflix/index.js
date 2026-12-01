@@ -13,6 +13,7 @@ import { all as allLangs } from "locale-codes";
 import subtitleXmlToVtt from "../../utils/subtitle-xml-to-vtt.js";
 import { v4 as uuid } from "uuid";
 import axios from "axios";
+import { matchesSeason } from "../season.js";
 
 export default async function netflix({
   name,
@@ -22,6 +23,7 @@ export default async function netflix({
   onTrailerFound,
   lang,
   fullAudioTracks,
+  season,
 }) {
   log({
     type: "INFO",
@@ -30,6 +32,7 @@ export default async function netflix({
 
   try {
     if (!trailerPage) {
+      if (!process.env.GOOGLE_SEARCH_API_KEY || !process.env.GOOGLE_SEARCH_ENGINE_ID) return false;
       log({
         type: "INFO",
         message: `Netflix | Searching for netflix page on Google`,
@@ -69,13 +72,14 @@ export default async function netflix({
     const { data: netflixPage, headers: netflixHeaders } = await axios.get(
       trailerPage
     );
-    const netflixCookies = netflixHeaders["set-cookie"].join("; ");
+    const netflixCookies = (netflixHeaders["set-cookie"] ?? []).join("; ");
 
     const $ = loadCheerio(netflixPage);
     const dataScript = $("script")
       .toArray()
-      .find((script) => script.children[0]?.data.includes("window.netflix"))
-      .children[0]?.data;
+      .find((script) => script.children[0]?.data?.includes("reactContext ="))
+      ?.children[0]?.data;
+    if (!dataScript) return false;
     const [_, dataStrRaw] = dataScript.split("reactContext =");
     const dataStr = dataStrRaw.trim().slice(0, -1);
     const data = JSON.parse(fixEscapeHex(dataStr));
@@ -91,7 +95,8 @@ export default async function netflix({
       trailers.push(graphqlData[supplemental]);
     }
 
-    trailers = trailers.filter((t) => t.videoId);
+    trailers = trailers.filter((t) => t.videoId && (season == null ||
+      (t.seasonNumber == null ? matchesSeason(t.title, season) : Number(t.seasonNumber) === season)));
 
     if (!trailers.length) {
       log({

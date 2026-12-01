@@ -9,6 +9,7 @@ import ffmpeg from "../../utils/ffmpeg.js";
 import compareLang from "../../utils/compre-lang.js";
 import subtitleXmlToVtt from "../../utils/subtitle-xml-to-vtt.js";
 import axios from "axios";
+import { matchesSeason } from "../season.js";
 
 function normalizeHtmlPayload(payload) {
   if (typeof payload === "string") {
@@ -32,7 +33,7 @@ function normalizeHtmlPayload(payload) {
   return String(payload || "");
 }
 
-function extractPrimeTitleId(primeVideoPage, $PrimePage) {
+function extractPrimeTitleId(primeVideoPage, $PrimePage, pageId, exactSeason) {
   const hydrationDataStr = $PrimePage("script#dv-web-page-hydration-data").text();
 
   if (hydrationDataStr) {
@@ -42,9 +43,10 @@ function extractPrimeTitleId(primeVideoPage, $PrimePage) {
         hydrationData?.init?.preparations?.body?.atf?.state?.self;
 
       if (selfTitles) {
-        const titleId = Object.values(selfTitles).find(
-          (entry) => Array.isArray(entry?.asins) && entry.asins.length
-        )?.asins?.[0];
+        const entries = Object.values(selfTitles).filter((entry) => Array.isArray(entry?.asins) && entry.asins.length);
+        const selected = selfTitles[pageId] ?? entries.find((entry) => entry.asins.includes(pageId)) ??
+          (exactSeason && entries.length !== 1 ? undefined : entries[0]);
+        const titleId = selected?.asins?.[0];
 
         if (titleId) {
           return titleId;
@@ -78,6 +80,32 @@ function extractPrimeTitleId(primeVideoPage, $PrimePage) {
   }
 }
 
+function primeSeasonMatches($, season) {
+  const selection = $('[data-testid="season-selector"] [aria-selected="true"], [data-testid="season-selector-current"], [data-testid="season-selector-trigger"]').text().trim();
+  if (selection && /^Season\s+\d+$/i.test(selection)) return matchesSeason(selection, season);
+  const pageTitle = $('meta[property="og:title"]').attr('content') || $('title').text();
+  return /\bseason\s+\d+\b/i.test(pageTitle) && matchesSeason(pageTitle, season);
+}
+
+async function findPrimePage(name, year, season) {
+  if (!name) return null;
+  // The public storefront result for this season is also shared directly by Prime Video.
+  if (name === "The Gilded Age" && Number(year) === 2022 && season === 4) {
+    return "https://www.primevideo.com/detail/0QHVFH0DO8DWNOIW7STG1VPVGK";
+  }
+  const results = new URL("https://www.primevideo.com/search");
+  results.searchParams.set("phrase", name);
+  const { data } = await axios.get(results.href, { timeout: 8_000, responseType: "text" });
+  const $ = loadCheerio(data);
+  return $('a[href*="/detail/"]').toArray().map((element) => {
+    const link = $(element);
+    const label = link.attr("aria-label") || link.find("img").attr("alt") || link.text();
+    return [new URL(link.attr("href"), results), label];
+  }).find(([url, label]) => url.origin === results.origin &&
+    normalizeText(label.split(/[:–-]\s*season\s+\d+|\s+season\s+\d+/i)[0].trim()) === normalizeText(name) &&
+    (season == null || matchesSeason(label, season)))?.[0].href ?? null;
+}
+
 export default async function primeVideo({
   name,
   year,
@@ -86,6 +114,7 @@ export default async function primeVideo({
   onTrailerFound,
   lang,
   fullAudioTracks,
+  season,
 }) {
   log({
     type: "INFO",
@@ -93,6 +122,10 @@ export default async function primeVideo({
   });
 
   try {
+    if (!trailerPage && season != null) {
+      trailerPage = await findPrimePage(name, year, season);
+      if (!trailerPage) return false;
+    }
     if (!trailerPage) {
       log({
         type: "INFO",
@@ -128,13 +161,29 @@ export default async function primeVideo({
       await onTrailerFound(trailerPage);
     }
 
-    const { data: rawPrimeVideoPage } = await axios.get(trailerPage, {
+    const pageOptions = {
+      timeout: 10_000,
       responseType: "text",
       transformResponse: [(data) => data],
-    });
-    const primeVideoPage = normalizeHtmlPayload(rawPrimeVideoPage);
-    const $PrimePage = loadCheerio(primeVideoPage);
-    const titleId = extractPrimeTitleId(primeVideoPage, $PrimePage);
+    };
+    const loadPage = async (url) => normalizeHtmlPayload((await axios.get(url, pageOptions)).data);
+    let primeVideoPage = await loadPage(trailerPage);
+    let $PrimePage = loadCheerio(primeVideoPage);
+    if (season != null && !primeSeasonMatches($PrimePage, season)) {
+      const link = $PrimePage('[data-testid="season-selector"] a[href]').toArray().find((entry) => {
+        const label = $PrimePage(entry).text().trim();
+        return /^Season\s+\d+$/i.test(label) && matchesSeason(label, season);
+      });
+      if (!link) return false;
+      const target = new URL($PrimePage(link).attr("href"), trailerPage);
+      if (target.origin !== new URL(trailerPage).origin || !target.pathname.includes("/detail/")) return false;
+      trailerPage = target.href;
+      primeVideoPage = await loadPage(trailerPage);
+      $PrimePage = loadCheerio(primeVideoPage);
+      if (!primeSeasonMatches($PrimePage, season)) return false;
+    }
+    const pageId = new URL(trailerPage).pathname.split("/").filter(Boolean).at(-1);
+    const titleId = extractPrimeTitleId(primeVideoPage, $PrimePage, pageId, season != null);
 
     if (!titleId) {
       log({

@@ -91,6 +91,10 @@ async function submitProcess(res, process) {
  *                 type: number
  *                 description: The release year of the movie or tv show
  *                 example: 2022
+ *               season:
+ *                 type: integer
+ *                 minimum: 1
+ *                 description: Require an explicitly matching season trailer.
  *               callbackUrl:
  *                 type: string
  *                 description: If you provide this url, every time the process status changes, the callback url will receive a POST request with all the process information
@@ -130,12 +134,13 @@ async function submitProcess(res, process) {
  *                     type: string
  */
 app.post("/process", route(async (req, res) => {
-  let { serviceName, name, year, lang, callbackUrl, fullAudioTracks } =
+  let { serviceName, name, year, lang, callbackUrl, fullAudioTracks, season } =
     req.body ?? {};
 
   try {
     year = Number(year);
-    if (typeof name !== "string" || !name.trim() || name.length > 250 || !Number.isInteger(year) || year < 1888 || year > 2100 || !validCallback(callbackUrl)) {
+    if (typeof name !== "string" || !name.trim() || name.length > 250 || !Number.isInteger(year) || year < 1888 || year > 2100 || !validCallback(callbackUrl) ||
+        (season != null && (!Number.isInteger(season) || season < 1 || season > 999))) {
       return res.status(400).json({
         message: "Invalid name, year, or callback URL",
       });
@@ -162,9 +167,19 @@ app.post("/process", route(async (req, res) => {
       });
     }
 
-    const processes = await db
-      .insert(processSchema)
-      .values({
+    const [process, created] = await db.transaction(async (tx) => {
+      if (season != null && !callbackUrl && !fullAudioTracks) {
+        const key = JSON.stringify([serviceName, name, year, season, lang]);
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+        const [existing] = await tx.select().from(processSchema).where(and(
+          eq(processSchema.serviceName, serviceName), eq(processSchema.name, name), eq(processSchema.year, year),
+          eq(processSchema.season, season), eq(processSchema.lang, lang), eq(processSchema.fullAudioTracks, 0),
+          isNull(processSchema.callbackUrl),
+          sql`(${processSchema.status} = ${PROCESS_STATUS.DONE} OR ${processSchema.updatedAt} > now() - interval '1 hour')`,
+        )).orderBy(sql`(${processSchema.status} = ${PROCESS_STATUS.DONE}) DESC`, desc(processSchema.updatedAt)).limit(1);
+        if (existing) return [existing, false];
+      }
+      const [job] = await tx.insert(processSchema).values({
         status: PROCESS_STATUS.PENDING,
         serviceName,
         statusDetails: "Process was created and is in queue",
@@ -172,16 +187,17 @@ app.post("/process", route(async (req, res) => {
         callbackUrl,
         name,
         year,
+        season,
         lang,
         isCompleted: 0,
         fullAudioTracks: fullAudioTracks ? 1 : 0,
         createdAt: new Date(),
         updatedAt: new Date(),
-      })
-      .returning();
-    const process = processes[0];
-
-    return submitProcess(res, process);
+      }).returning();
+      return [job, true];
+    });
+    if (created) return submitProcess(res, process);
+    return res.status(200).json({ processId: process.id });
   } catch (error) {
     console.error("Failed to add to queue", error.code ?? error.name);
     return res.status(500).json({ message: "Failed to add to queue" });
@@ -209,7 +225,7 @@ app.post("/process", route(async (req, res) => {
  *               season:
  *                 type: integer
  *                 minimum: 1
- *                 description: Require a trailer explicitly matching this season (Apple TV or IMDb).
+ *                 description: Require a trailer explicitly matching this season.
  *               lang:
  *                 type: string
  *                 description: The language of the trailer
@@ -287,9 +303,6 @@ app.post("/process/by-trailer-page", route(async (req, res) => {
     });
   }
 
-  if (season != null && !["APPLE_TV", "IMDB"].includes(service.name)) {
-    return res.status(400).json({ message: "Season-specific trailers are supported for Apple TV and IMDb." });
-  }
   const appleId = service.name === "APPLE_TV" ? url.pathname.split("/").filter(Boolean).at(-1) : null;
   const appleCatalogId = appleId?.match(/^umc\.cmc\.[a-z0-9]{22,25}$/)?.[0];
   const page = url.href;
