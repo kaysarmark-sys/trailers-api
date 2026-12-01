@@ -2,6 +2,7 @@ import axios from "axios";
 import { load } from "cheerio";
 import { imdbVideoId } from "./pages.js";
 import { matchesSeason } from "../season.js";
+import { matchesPreviewSeason, promotionalLabel, promoWords } from "../preview-metadata.js";
 
 const partner = axios.create({ timeout: 6_000, maxRedirects: 0, responseType: "text" });
 const publisherFeed = "https://profiles.yahoo.com/brands/imdb/";
@@ -10,11 +11,12 @@ let recent;
 
 const normalize = (text) => text.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
 
-export function matchesPublishedTrailer(label, name, season) {
+export function matchesPublishedTrailer(label, name, season, allowPromos = false) {
   if (typeof label !== "string") return false;
-  const parts = label.match(/^(.*?)\s*(?::|\||\s[-–—])\s*((?:official\s+)?(?:trailer|teaser|season|series)\b.*)$/i);
-  if (!parts || normalize(parts[1]) !== normalize(name) || !/\b(?:trailer|teaser)\b/i.test(parts[2])) return false;
-  return season != null ? matchesSeason(parts[2], season) : !/\b(?:season|series)\s*\d+\b|\bs\d+\b/i.test(parts[2]);
+  const parts = label.match(new RegExp(`^(.*?)\\s*(?::|\\||\\s[-–—])\\s*((?:official\\s+)?(?:${promoWords}|season|series)\\b.*)$`, "i"));
+  if (!parts || normalize(parts[1]) !== normalize(name) || !(allowPromos ? promotionalLabel(parts[2]) : /\b(?:trailer|teaser)\b/i.test(parts[2]))) return false;
+  return season != null ? (allowPromos ? matchesPreviewSeason(parts[2], season) : matchesSeason(parts[2], season)) :
+    !/\b(?:season|series)\s*\d+\b|\bs\d+\b/i.test(parts[2]);
 }
 
 function partnerVideoUrl(value) {
@@ -50,9 +52,9 @@ async function indexedLinks(name, season) {
   return [...new Set(links)].slice(0, 4);
 }
 
-export async function discoverPublishedTrailer({ name, season, accepts }) {
+export async function discoverPublishedTrailer({ name, season, accepts, allowPromos }) {
   const listed = await feedLinks().catch(() => []);
-  const recentMatches = listed.filter(({ label }) => matchesPublishedTrailer(label, name, season)).map(({ url }) => url);
+  const recentMatches = listed.filter(({ label }) => matchesPublishedTrailer(label, name, season, allowPromos)).map(({ url }) => url);
   const checked = new Set();
   for (const links of [recentMatches, null]) {
     const candidates = links ?? await indexedLinks(name, season).catch(() => []);
@@ -60,7 +62,7 @@ export async function discoverPublishedTrailer({ name, season, accepts }) {
       if (checked.has(url)) continue;
       checked.add(url);
       const clip = await readPublishedTrailer(url).catch(() => null);
-      if (clip && matchesPublishedTrailer(clip.title, name, season) && accepts(clip)) return clip;
+      if (clip && matchesPublishedTrailer(clip.title, name, season, allowPromos) && accepts(clip)) return clip;
     }
   }
   return null;

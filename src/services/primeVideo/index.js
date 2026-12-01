@@ -115,6 +115,7 @@ export default async function primeVideo({
   lang,
   fullAudioTracks,
   season,
+  direct = false,
 }) {
   log({
     type: "INFO",
@@ -227,6 +228,16 @@ export default async function primeVideo({
     }
 
     const playbackUrls = trailerInfo.playbackUrls;
+
+    if (direct) {
+      const manifests = Object.values(playbackUrls?.urlSets ?? {})
+        .map(set => set.urls?.manifest).filter(manifest => manifest?.url?.startsWith("https://"));
+      const manifest = manifests.find(value => value.videoQuality === "HD") ?? manifests[0];
+      if (!manifest) return false;
+      const { data } = await axios.get(manifest.url, { responseType: "text", timeout: 5_000 });
+      if (!/<MPD\b/i.test(data) || /<ContentProtection\b/i.test(data)) return false;
+      return [{ url: manifest.url, title: season == null ? "Trailer" : `Season ${season} trailer`, format: "dash" }];
+    }
 
     if (!playbackUrls?.audioTracks?.length) {
       log({

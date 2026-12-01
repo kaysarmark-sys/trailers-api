@@ -12,6 +12,7 @@ import { processSchema, trailersSchema } from "./db/schema.js";
 import { enqueueProcess } from "./queue.js";
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { canonicalImdbVideoPage } from "./services/imdb/pages.js";
+import { isPreviewService, resolvePreview } from "./services/preview.js";
 
 const app = express();
 app.use(express.json({ limit: "16kb" }));
@@ -33,7 +34,7 @@ app.get("/docs", (_req, res) => {
 });
 app.use("/docs", swaggerUi.serveFiles(specs));
 
-app.use(["/process", "/trailers/feed"], (req, res, next) => {
+app.use(["/process", "/trailers/feed", "/trailers/preview"], (req, res, next) => {
   const key = process.env.TRAILER_API_KEY;
   if (!key) return res.status(503).json({ message: "Trailer API is not configured" });
   const expected = Buffer.from(`Bearer ${key}`);
@@ -41,10 +42,28 @@ app.use(["/process", "/trailers/feed"], (req, res, next) => {
   if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
     return res.status(401).json({ message: "Authorization required" });
   }
-  return Promise.resolve().then(ensureDatabase).then(() => next(), next);
+  return next();
 });
+app.use(["/process", "/trailers/feed"], (_req, _res, next) => Promise.resolve().then(ensureDatabase).then(() => next(), next));
 
 const route = (handler) => (req, res, next) => Promise.resolve(handler(req, res)).catch(next);
+
+app.post("/trailers/preview", route(async (req, res) => {
+  const { service, trailerPage, season, name, year } = req.body ?? {};
+  if (typeof service !== "string" || !isPreviewService(service) ||
+      (season != null && (!Number.isInteger(season) || season < 1 || season > 999)) ||
+      (name != null && (typeof name !== "string" || name.length > 250)) ||
+      (year != null && (!Number.isInteger(year) || year < 1888 || year > 2100)) ||
+      (trailerPage != null && typeof trailerPage !== "string")) return res.status(400).json({ message: "Invalid preview request" });
+  res.set("Cache-Control", "no-store");
+  try {
+    const clips = await resolvePreview({ service, trailerPage, season, name, year });
+    return res.json({ season: season ?? null, clips });
+  } catch (error) {
+    console.warn("Preview source unavailable", service, error.response?.status ?? error.code ?? error.name);
+    return res.json({ season: season ?? null, clips: [] });
+  }
+}));
 function validCallback(callbackUrl) {
   return callbackUrl == null || (typeof callbackUrl === "string" && callbackUrl.startsWith("https://")
     && callbackUrl === process.env.TRAILER_CALLBACK_URL);

@@ -6,6 +6,7 @@ import { load as loadCheerio } from "cheerio";
 import downloadHls from "../../utils/download-hls.js";
 import axios from "axios";
 import { matchesSeason } from "../season.js";
+import { matchesPreviewSeason } from "../preview-metadata.js";
 
 function extractAppleTvTrailers($, unique) {
   const serializedDataStr = $("script#serialized-server-data").text();
@@ -87,11 +88,11 @@ async function resolveClipManifest(clipPage) {
     item.playable?.assets?.hlsUrl)?.playable.assets.hlsUrl;
 }
 
-export async function appleTvTrailerSources(trailerPage, season) {
+export async function appleTvTrailerSources(trailerPage, season, allowPromos = false) {
   const unique = new URL(trailerPage).pathname.split("/").filter(Boolean).pop();
   const { data } = await axios.get(trailerPage, { timeout: 10_000 });
   const candidates = extractAppleTvTrailers(loadCheerio(data), unique).filter(({ title, season: tagged }) =>
-    season == null || (tagged == null ? matchesSeason(title, season) : tagged === season));
+    season == null || (tagged == null ? (allowPromos ? matchesPreviewSeason(title, season) : matchesSeason(title, season)) : tagged === season));
   const sources = await Promise.allSettled(candidates.map(async ({ title, hlsUrl, clipPage }) => ({
     title,
     hlsUrl: hlsUrl || await resolveClipManifest(clipPage),
