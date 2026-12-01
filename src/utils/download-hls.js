@@ -35,10 +35,10 @@ export default async function downloadHls({ url, outPath, lang }) {
     const subtitles = Object.values(masterPlaylistParser.manifest.mediaGroups?.SUBTITLES?.[subtitleGroupId] || {})
         .filter(subtitle => subtitle?.uri);
 
-    return await handleMasterPlaylist({ playlist: bestPlaylist, outPath, lang, audios, subtitles });
+    return await handleMasterPlaylist({ playlist: bestPlaylist, masterUrl: url, outPath, lang, audios, subtitles });
 }
 
-async function handleMasterPlaylist({ playlist, outPath, lang, audios, subtitles }) {
+async function handleMasterPlaylist({ playlist, masterUrl, outPath, lang, audios, subtitles }) {
     if (!playlist) {
         throw new Error('No playlist found');
     }
@@ -76,7 +76,7 @@ async function handleMasterPlaylist({ playlist, outPath, lang, audios, subtitles
         }
 
         const tempSubtitleFolder = fs.mkdtempSync(path.join(path.dirname(outPath), 'download-hls-subtitle-'));
-        const subtitlePath = await handlePlaylist({ playlist: subtitle, folderPath: tempSubtitleFolder });
+        const subtitlePath = await handlePlaylist({ playlist: subtitle, folderPath: tempSubtitleFolder, masterUrl });
         await handleSubtitle({ subtitlePath });
         const locate = new Intl.Locale(subtitle.language);
         downloadedSubtitles.push({
@@ -98,7 +98,7 @@ async function handleMasterPlaylist({ playlist, outPath, lang, audios, subtitles
         }
 
         const tempAudioFolder = fs.mkdtempSync(path.join(path.dirname(outPath), 'download-hls-audio-'));
-        const audioPath = await handlePlaylist({ playlist: audio, folderPath: tempAudioFolder });
+        const audioPath = await handlePlaylist({ playlist: audio, folderPath: tempAudioFolder, masterUrl });
 
         downloadedAudios.push({
             path: audioPath,
@@ -111,7 +111,7 @@ async function handleMasterPlaylist({ playlist, outPath, lang, audios, subtitles
     }
 
     const tempVideoFolder = fs.mkdtempSync(path.join(path.dirname(outPath), 'download-hls-video-'));
-    const videoPath = await handlePlaylist({ playlist, folderPath: tempVideoFolder });
+    const videoPath = await handlePlaylist({ playlist, folderPath: tempVideoFolder, masterUrl });
 
     await new Promise((resolve, reject) => {
         const command = ffmpeg(videoPath);
@@ -227,15 +227,15 @@ function splitArrayIntoParts(array) {
     return parts;
 }
 
-async function handlePlaylist({ playlist, folderPath }) {
+async function handlePlaylist({ playlist, folderPath, masterUrl }) {
     if (!playlist) {
         throw new Error('No playlist found');
     }
 
-    const baseUrl = path.dirname(playlist.uri);
+    const playlistUrl = new URL(playlist.uri, masterUrl);
     const contentPath = path.join(folderPath, 'playlist.m3u8');
     await downloadFile({
-        url: playlist.uri,
+        url: playlistUrl.href,
         path: contentPath
     });
     const content = fs.readFileSync(contentPath, 'utf-8');
@@ -245,19 +245,17 @@ async function handlePlaylist({ playlist, folderPath }) {
     parser.end();
 
     const rawSegments = parser.manifest.segments;
-    const inicialSegment = rawSegments[0].map?.uri || rawSegments[0].uri;
-    const segments = [
-        inicialSegment,
-        ...rawSegments.map(segment => segment.uri),
-    ]
+    if (!rawSegments.length) throw new Error("HLS playlist contains no media segments");
+    const init = rawSegments[0].map?.uri;
+    const segments = rawSegments.map(segment => segment.uri);
+    if (init) segments.unshift(init);
 
-    const ext = inicialSegment.split('.').pop();
-    const allSegmentsPath = path.join(folderPath, `all_segments.${ext}`);
+    const ext = path.extname(new URL(segments[0], playlistUrl).pathname);
+    const allSegmentsPath = path.join(folderPath, `all_segments${ext}`);
     for (let i = 0; i < segments.length; i++) {
-        const segment = segments[i];
-        const uri = path.join(baseUrl, segment);
+        const uri = new URL(segments[i], playlistUrl);
         await downloadFile({
-            url: uri,
+            url: uri.href,
             path: allSegmentsPath,
             append: i > 0
         });
