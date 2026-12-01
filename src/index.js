@@ -27,7 +27,10 @@ app.get("/health", async (_req, res) => {
     return res.status(503).json({ status: "database_unavailable" });
   }
 });
-app.use("/docs", swaggerUi.serve, swaggerUi.setup(specs));
+app.get("/docs", (_req, res) => {
+  res.type("html").send(swaggerUi.generateHTML(specs).replace(/(href|src)="\.\//g, '$1="/docs/'));
+});
+app.use("/docs", swaggerUi.serveFiles(specs));
 
 app.use(["/process", "/trailers/feed"], (req, res, next) => {
   const key = process.env.TRAILER_API_KEY;
