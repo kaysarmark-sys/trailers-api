@@ -10,6 +10,7 @@ import compareLang from "../../utils/compre-lang.js";
 import subtitleXmlToVtt from "../../utils/subtitle-xml-to-vtt.js";
 import axios from "axios";
 import { matchesSeason } from "../season.js";
+import { episodePreview } from "../preview-metadata.js";
 
 function normalizeHtmlPayload(payload) {
   if (typeof payload === "string") {
@@ -81,9 +82,10 @@ function extractPrimeTitleId(primeVideoPage, $PrimePage, pageId, exactSeason) {
 }
 
 function primeSeasonMatches($, season) {
+  const pageTitle = $('meta[property="og:title"]').attr('content') || $('title').text();
+  if (episodePreview(pageTitle)) return false;
   const selection = $('[data-testid="season-selector"] [aria-selected="true"], [data-testid="season-selector-current"], [data-testid="season-selector-trigger"]').text().trim();
   if (selection && /^Season\s+\d+$/i.test(selection)) return matchesSeason(selection, season);
-  const pageTitle = $('meta[property="og:title"]').attr('content') || $('title').text();
   return /\bseason\s+\d+\b/i.test(pageTitle) && matchesSeason(pageTitle, season);
 }
 
@@ -116,6 +118,7 @@ export default async function primeVideo({
   fullAudioTracks,
   season,
   direct = false,
+  fallback = false,
 }) {
   log({
     type: "INFO",
@@ -170,6 +173,28 @@ export default async function primeVideo({
     const loadPage = async (url) => normalizeHtmlPayload((await axios.get(url, pageOptions)).data);
     let primeVideoPage = await loadPage(trailerPage);
     let $PrimePage = loadCheerio(primeVideoPage);
+    if (direct && fallback) {
+      const previous = new Map();
+      const origin = new URL(trailerPage).origin;
+      $PrimePage('[data-testid="season-selector"] a[href], [role="listbox"] a[href]').each((_, entry) => {
+        const link = $PrimePage(entry);
+        const number = Number(link.text().trim().match(/^Season\s+(\d+)$/i)?.[1]);
+        const target = new URL(link.attr("href"), trailerPage);
+        if (number > 0 && number < season && target.origin === origin && target.pathname.includes("/detail/"))
+          previous.set(number, target.href);
+      });
+      const selection = $PrimePage('[data-testid="season-selector-current"], [data-testid="season-selector-trigger"]').first().text().trim();
+      const current = Number(selection.match(/^Season\s+(\d+)$/i)?.[1]);
+      if (current > 0 && current < season && primeSeasonMatches($PrimePage, current)) previous.set(current, trailerPage);
+      const numbers = [...previous.keys()].sort((a, b) => b - a);
+      for (let index = 0; index < numbers.length; index += 3) {
+        const options = await Promise.all(numbers.slice(index, index + 3).map(number =>
+          primeVideo({ trailerPage: previous.get(number), lang, season: number, direct }).catch(() => false)));
+        const newest = options.find(Boolean);
+        if (newest) return newest;
+      }
+      return false;
+    }
     if (season != null && !primeSeasonMatches($PrimePage, season)) {
       const link = $PrimePage('[data-testid="season-selector"] a[href]').toArray().find((entry) => {
         const label = $PrimePage(entry).text().trim();
@@ -236,7 +261,7 @@ export default async function primeVideo({
       if (!manifest) return false;
       const { data } = await axios.get(manifest.url, { responseType: "text", timeout: 5_000 });
       if (!/<MPD\b/i.test(data) || /<ContentProtection\b/i.test(data)) return false;
-      return [{ url: manifest.url, title: season == null ? "Trailer" : `Season ${season} trailer`, format: "dash" }];
+      return [{ url: manifest.url, title: season == null ? "Trailer" : `Season ${season} trailer`, format: "dash", season }];
     }
 
     if (!playbackUrls?.audioTracks?.length) {

@@ -6,7 +6,10 @@ import { load as loadCheerio } from "cheerio";
 import downloadHls from "../../utils/download-hls.js";
 import axios from "axios";
 import { matchesSeason } from "../season.js";
-import { matchesPreviewSeason } from "../preview-metadata.js";
+import { episodePreview, previewSeason, promotionalLabel } from "../preview-metadata.js";
+
+const episodeAsset = item => Boolean(item.episodeNumber != null || item.media?.episodeNumber != null ||
+  /episode/i.test(item.segue?.destination?.targetType ?? "") || /[?&]targetType=Episode\b/i.test(item.segue?.url ?? ""));
 
 function extractAppleTvTrailers($, unique) {
   const serializedDataStr = $("script#serialized-server-data").text();
@@ -28,6 +31,7 @@ function extractAppleTvTrailers($, unique) {
           season: Number(item.seasonNumber || item.media?.seasonNumber) || undefined,
           hlsUrl: item.playables?.[0]?.assets?.hlsUrl,
           clipPage: item.segue?.url,
+          episode: episodeAsset(item),
         }))
         .filter((item) => item.hlsUrl || item.clipPage);
 
@@ -52,6 +56,7 @@ function extractAppleTvTrailers($, unique) {
           title: item.title,
           season: Number(item.seasonNumber || item.media?.seasonNumber) || undefined,
           hlsUrl: item.playables?.[0]?.assets?.hlsUrl,
+          episode: episodeAsset(item),
         }))
         .filter((item) => item.hlsUrl);
 
@@ -88,14 +93,23 @@ async function resolveClipManifest(clipPage) {
     item.playable?.assets?.hlsUrl)?.playable.assets.hlsUrl;
 }
 
-export async function appleTvTrailerSources(trailerPage, season, allowPromos = false) {
-  const unique = new URL(trailerPage).pathname.split("/").filter(Boolean).pop();
+export async function appleTvTrailerSources(trailerPage, season, allowPromos = false, fallback = false) {
+  const pathname = new URL(trailerPage).pathname;
+  if (allowPromos && /\/episode\//i.test(pathname)) return [];
+  const unique = pathname.split("/").filter(Boolean).pop();
   const { data } = await axios.get(trailerPage, { timeout: 10_000 });
-  const candidates = extractAppleTvTrailers(loadCheerio(data), unique).filter(({ title, season: tagged }) =>
-    season == null || (tagged == null ? (allowPromos ? matchesPreviewSeason(title, season) : matchesSeason(title, season)) : tagged === season));
-  const sources = await Promise.allSettled(candidates.map(async ({ title, hlsUrl, clipPage }) => ({
+  const candidates = extractAppleTvTrailers(loadCheerio(data), unique).flatMap(clip => {
+    if (!allowPromos) return season == null || (clip.season == null ? matchesSeason(clip.title, season) : clip.season === season) ? [clip] : [];
+    if (clip.episode || episodePreview(clip.title)) return [];
+    const matched = season == null ? null : previewSeason(clip.title, season, { tagged: clip.season, fallback });
+    // A clip on the Trailers shelf can use a branded title such as "Welcome Back: Season 2".
+    if (season != null && (matched == null || (!promotionalLabel(clip.title) && !clip.clipPage && clip.season == null))) return [];
+    return [{ ...clip, season: matched }];
+  });
+  const sources = await Promise.allSettled(candidates.map(async ({ title, hlsUrl, clipPage, season: matched }) => ({
     title,
     hlsUrl: hlsUrl || await resolveClipManifest(clipPage),
+    season: matched,
   })));
   return sources.flatMap((source) => source.status === "fulfilled" && source.value.hlsUrl ? [source.value] : []);
 }

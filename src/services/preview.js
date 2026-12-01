@@ -3,7 +3,7 @@ import { load } from "cheerio";
 import { appleTvTrailerSources } from "./appleTv/index.js";
 import imdb from "./imdb/index.js";
 import primeVideo from "./primeVideo/index.js";
-import { matchesPreviewSeason, promotionalLabel } from "./preview-metadata.js";
+import { episodePreview, previewSeason, promotionalLabel } from "./preview-metadata.js";
 
 const knownPages = {
   APPLE_TV: {
@@ -49,18 +49,18 @@ const mediaHosts = [
   "bbci.co.uk", "bbc.co.uk", "bbc.com",
 ];
 
-export function playablePreview(url, title, format) {
+export function playablePreview(url, title, format, season) {
   try {
     const asset = new URL(url);
     if (asset.protocol !== "https:" || asset.username || asset.password || asset.port ||
         !mediaHosts.some(host => asset.hostname === host || asset.hostname.endsWith("." + host))) return null;
     const type = format ?? (asset.pathname.endsWith(".m3u8") ? "hls" :
       asset.pathname.endsWith(".mpd") ? "dash" : asset.pathname.endsWith(".mp4") ? "mp4" : null);
-    return type ? { url: asset.href, title, format: type } : null;
+    return type ? { url: asset.href, title, format: type, ...(season != null && { season }) } : null;
   } catch { return null; }
 }
 
-async function metadataPreview(page, season, service) {
+async function metadataPreview(page, season, service, fallback) {
   const { data } = await sourceClient.get(page, { maxRedirects: 3, beforeRedirect: (redirect) => {
     if (redirect.protocol !== "https:" || !domains[service].includes(redirect.hostname)) throw new Error("Invalid preview redirect");
   } });
@@ -71,17 +71,28 @@ async function metadataPreview(page, season, service) {
       return Array.isArray(decoded) ? decoded : [decoded, ...(decoded["@graph"] ?? [])];
     } catch { return []; }
   });
-  const clips = json.flatMap((item) => item?.["@type"] === "VideoObject" ? [{ item, declared: false }] :
-    [item?.trailer].flat().filter(Boolean).map(video => ({ item: video, declared: true })));
-  return clips.filter(({ item, declared }) => (declared || promotionalLabel(item.name)) && matchesPreviewSeason(item.name, season))
-    .map(({ item }) => playablePreview(item.contentUrl, item.name)).filter(Boolean);
+  const isEpisode = item => [item?.["@type"]].flat().includes("TVEpisode") ||
+    item?.episodeNumber != null || item?.partOfEpisode != null;
+  const clips = json.filter(item => !isEpisode(item)).flatMap(item =>
+    item?.["@type"] === "VideoObject" ? [{ item }] :
+      [item?.trailer].flat().filter(Boolean).map(video => ({
+        item: video, declared: true, tagged: item["@type"] === "TVSeason" ? Number(item.seasonNumber) : null,
+      })));
+  return clips.flatMap(({ item, declared, tagged }) => {
+    if (isEpisode(item) || episodePreview(item.name) || !(declared || promotionalLabel(item.name))) return [];
+    const matched = season == null ? null : previewSeason(item.name, season, { tagged, fallback });
+    const clip = season != null && matched == null ? null : playablePreview(item.contentUrl, item.name, undefined, matched);
+    return clip ? [clip] : [];
+  });
 }
 
-async function bbcPreview(page, season) {
+async function bbcPreview(page, season, fallback) {
   const { data } = await axios.get(page, { timeout: 5_000, maxRedirects: 0 });
   const $ = load(data);
   const title = $("title").text();
-  if (!promotionalLabel(title) || !matchesPreviewSeason(title, season) || !data.includes('"embedRights":"allowed"')) return [];
+  const matched = season == null ? null : previewSeason(title, season, { fallback });
+  if (!promotionalLabel(title) || episodePreview(title) || (season != null && matched == null) ||
+      !data.includes('"embedRights":"allowed"')) return [];
   const version = data.match(/"versionPid":"(p[a-z0-9]{7})"/i)?.[1];
   if (!version) return [];
   const result = await axios.get(`https://open.live.bbc.co.uk/mediaselector/6/select/version/2.0/mediaset/pc/vpid/${version}/format/json`,
@@ -89,26 +100,40 @@ async function bbcPreview(page, season) {
   if (result.status === 403) return [];
   return (result.data?.media ?? []).filter(asset => asset.kind === "video")
     .flatMap(asset => asset.connection ?? []).filter(connection => connection.transferFormat === "hls")
-    .map(connection => playablePreview(connection.href, title, "hls")).filter(Boolean);
+    .map(connection => playablePreview(connection.href, title, "hls", matched)).filter(Boolean);
 }
 
-export async function resolvePreview({ service, trailerPage, name, year, season }) {
-  const identity = (name ?? "").replace(/\s*\(\d{4}\)$/, "").trim().toLowerCase() + "|" + (year ?? "") + "|" + (season ?? "");
-  const page = knownPages[service]?.[identity] ?? suppliedPage(service, trailerPage);
+export async function resolvePreview({ service, trailerPage, name, year, season, fallback = false }) {
+  const prefix = (name ?? "").replace(/\s*\(\d{4}\)$/, "").trim().toLowerCase() + "|" + (year ?? "") + "|";
+  const pages = knownPages[service] ?? {};
+  const previousPage = previewServiceSeasonPages(pages, prefix, season).find(([number]) => number < season)?.[1];
+  const page = (fallback && service === "BROADCASTER" ? previousPage : pages[prefix + (season ?? "")]) ??
+    suppliedPage(service, trailerPage) ?? (fallback ? previousPage : undefined);
   let clips = [];
   if (service === "IMDB") {
-    clips = (await imdb({ trailerPage: page, name, year, season, direct: true })) || [];
+    clips = (await imdb({ trailerPage: page, name, year, season, direct: true, fallback })) || [];
   } else if (service === "APPLE_TV" && page) {
-    const assets = await appleTvTrailerSources(page, season, true);
-    clips = assets.map(x => playablePreview(x.hlsUrl, x.title, "hls")).filter(Boolean);
+    clips = (await appleTvTrailerSources(page, season, true, fallback)).map(x => ({ ...x, url: x.hlsUrl, format: "hls" }));
   } else if (service === "NETFLIX" && page) {
-    clips = await metadataPreview(page, season, service);
+    clips = await metadataPreview(page, season, service, fallback);
   } else if (service === "PRIME_VIDEO" && page) {
-    clips = await metadataPreview(page, season, service).catch(() => []);
-    if (!clips.length) clips = (await primeVideo({ name, year, season, trailerPage: page, lang: "en-US", direct: true })) || [];
+    clips = await metadataPreview(page, season, service, fallback).catch(() => []);
+    if (clips.every(clip => fallback && clip.season < season - 1)) {
+      const assets = (await primeVideo({ name, year, season, fallback, trailerPage: page, lang: "en-US", direct: true })) || [];
+      clips.push(...assets);
+    }
   } else if (service === "BROADCASTER" && page) {
-    clips = await bbcPreview(page, season);
+    clips = await bbcPreview(page, season, fallback);
   }
-  return clips.map(x => playablePreview(x.url, x.title, x.format)).filter(Boolean)
-    .sort((a, b) => Number(/\btrailer\b/i.test(b.title)) - Number(/\btrailer\b/i.test(a.title))).slice(0, 3);
+  return clips.filter(x => season == null || (Number.isInteger(x.season) && x.season > 0 &&
+    (fallback ? x.season < season : x.season === season)))
+    .map(x => playablePreview(x.url, x.title, x.format, x.season)).filter(Boolean)
+    .sort((a, b) => (b.season ?? 0) - (a.season ?? 0) ||
+      Number(/\btrailer\b/i.test(b.title)) - Number(/\btrailer\b/i.test(a.title))).slice(0, 3);
+}
+
+function previewServiceSeasonPages(pages, prefix, season) {
+  if (!(season > 1)) return [];
+  return Object.entries(pages).filter(([identity]) => identity.startsWith(prefix))
+    .map(([identity, page]) => [Number(identity.slice(prefix.length)), page]).sort(([a], [b]) => b - a);
 }

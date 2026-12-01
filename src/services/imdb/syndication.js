@@ -2,7 +2,7 @@ import axios from "axios";
 import { load } from "cheerio";
 import { imdbVideoId } from "./pages.js";
 import { matchesSeason } from "../season.js";
-import { matchesPreviewSeason, promotionalLabel, promoWords } from "../preview-metadata.js";
+import { episodePreview, previewSeason, promotionalLabel, promoWords } from "../preview-metadata.js";
 
 const partner = axios.create({ timeout: 6_000, maxRedirects: 0, responseType: "text" });
 const publisherFeed = "https://profiles.yahoo.com/brands/imdb/";
@@ -11,12 +11,12 @@ let recent;
 
 const normalize = (text) => text.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
 
-export function matchesPublishedTrailer(label, name, season, allowPromos = false) {
+export function matchesPublishedTrailer(label, name, season, allowPromos = false, fallback = false) {
   if (typeof label !== "string") return false;
   const parts = label.match(new RegExp(`^(.*?)\\s*(?::|\\||\\s[-–—])\\s*((?:official\\s+)?(?:${promoWords}|season|series)\\b.*)$`, "i"));
   if (!parts || normalize(parts[1]) !== normalize(name) || !(allowPromos ? promotionalLabel(parts[2]) : /\b(?:trailer|teaser)\b/i.test(parts[2]))) return false;
-  return season != null ? (allowPromos ? matchesPreviewSeason(parts[2], season) : matchesSeason(parts[2], season)) :
-    !/\b(?:season|series)\s*\d+\b|\bs\d+\b/i.test(parts[2]);
+  return season != null ? (allowPromos ? previewSeason(parts[2], season, { fallback }) != null : matchesSeason(parts[2], season)) :
+    !episodePreview(parts[2]) && !/\b(?:season|series)\s*\d+\b|\bs\d+\b/i.test(parts[2]);
 }
 
 function partnerVideoUrl(value) {
@@ -43,29 +43,35 @@ async function feedLinks() {
   return recent.pending;
 }
 
-async function indexedLinks(name, season) {
+async function indexedLinks(name, season, fallback) {
   const search = new URL("https://video.search.yahoo.com/search/video");
-  search.searchParams.set("p", name + (season == null ? " Trailer IMDb Yahoo" : ` Season ${season} IMDb Yahoo`));
+  search.searchParams.set("p", name + (season == null ? " Trailer IMDb Yahoo" :
+    fallback ? " Season Trailer IMDb Yahoo" : ` Season ${season} IMDb Yahoo`));
   const { data } = await partner.get(search.href);
   const text = data.replace(/%3a/gi, ":").replace(/%2f/gi, "/").replaceAll("\\/", "/");
   const links = text.match(/https:\/\/www\.yahoo\.com\/entertainment\/videos\/[a-z0-9-]+\.html/gi) ?? [];
   return [...new Set(links)].slice(0, 4);
 }
 
-export async function discoverPublishedTrailer({ name, season, accepts, allowPromos }) {
+export async function discoverPublishedTrailer({ name, season, accepts, allowPromos, fallback }) {
   const listed = await feedLinks().catch(() => []);
-  const recentMatches = listed.filter(({ label }) => matchesPublishedTrailer(label, name, season, allowPromos)).map(({ url }) => url);
+  const recentMatches = listed.filter(({ label }) => matchesPublishedTrailer(label, name, season, allowPromos, fallback)).map(({ url }) => url);
   const checked = new Set();
+  let best = null;
   for (const links of [recentMatches, null]) {
-    const candidates = links ?? await indexedLinks(name, season).catch(() => []);
+    const candidates = links ?? await indexedLinks(name, season, fallback).catch(() => []);
     for (const url of candidates) {
       if (checked.has(url)) continue;
       checked.add(url);
       const clip = await readPublishedTrailer(url).catch(() => null);
-      if (clip && matchesPublishedTrailer(clip.title, name, season, allowPromos) && accepts(clip)) return clip;
+      if (!clip || !matchesPublishedTrailer(clip.title, name, season, allowPromos, fallback) || !accepts(clip)) continue;
+      if (!fallback) return clip;
+      const matched = previewSeason(clip.title, season, { fallback });
+      if (matched === season - 1) return clip;
+      if (!best || matched > best.season) best = { ...clip, season: matched };
     }
   }
-  return null;
+  return best;
 }
 
 export async function readPublishedTrailer(url, expectedClip) {

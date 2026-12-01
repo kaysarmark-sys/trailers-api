@@ -49,15 +49,16 @@ app.use(["/process", "/trailers/feed"], (_req, _res, next) => Promise.resolve().
 const route = (handler) => (req, res, next) => Promise.resolve(handler(req, res)).catch(next);
 
 app.post("/trailers/preview", route(async (req, res) => {
-  const { service, trailerPage, season, name, year } = req.body ?? {};
+  const { service, trailerPage, season, name, year, fallback = false } = req.body ?? {};
   if (typeof service !== "string" || !isPreviewService(service) ||
       (season != null && (!Number.isInteger(season) || season < 1 || season > 999)) ||
       (name != null && (typeof name !== "string" || name.length > 250)) ||
       (year != null && (!Number.isInteger(year) || year < 1888 || year > 2100)) ||
-      (trailerPage != null && typeof trailerPage !== "string")) return res.status(400).json({ message: "Invalid preview request" });
+      (trailerPage != null && typeof trailerPage !== "string") ||
+      typeof fallback !== "boolean" || (fallback && !(season > 1))) return res.status(400).json({ message: "Invalid preview request" });
   res.set("Cache-Control", "no-store");
   try {
-    const clips = await resolvePreview({ service, trailerPage, season, name, year });
+    const clips = await resolvePreview({ service, trailerPage, season, name, year, fallback });
     return res.json({ season: season ?? null, clips });
   } catch (error) {
     console.warn("Preview source unavailable", service, error.response?.status ?? error.code ?? error.name);
