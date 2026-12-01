@@ -57,6 +57,7 @@ app.post("/trailers/preview", route(async (req, res) => {
       (trailerPage != null && typeof trailerPage !== "string") ||
       typeof fallback !== "boolean" || (fallback && !(season > 1))) return res.status(400).json({ message: "Invalid preview request" });
   res.set("Cache-Control", "no-store");
+  if (service !== "IMDB") return res.json({ season: season ?? null, clips: [] });
   try {
     const clips = await resolvePreview({ service, trailerPage, season, name, year, fallback });
     return res.json({ season: season ?? null, clips });

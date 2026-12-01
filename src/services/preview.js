@@ -1,7 +1,7 @@
 import axios from "axios";
 import { load } from "cheerio";
 import { appleTvTrailerSources } from "./appleTv/index.js";
-import imdb from "./imdb/index.js";
+import { imdbPreview } from "./imdb/preview.js";
 import primeVideo from "./primeVideo/index.js";
 import { episodePreview, previewSeason, promotionalLabel } from "./preview-metadata.js";
 
@@ -111,7 +111,7 @@ export async function resolvePreview({ service, trailerPage, name, year, season,
     suppliedPage(service, trailerPage) ?? (fallback ? previousPage : undefined);
   let clips = [];
   if (service === "IMDB") {
-    clips = (await imdb({ trailerPage: page, name, year, season, direct: true, fallback })) || [];
+    clips = await imdbPreview({ trailerPage: page, name, year, season, fallback });
   } else if (service === "APPLE_TV" && page) {
     clips = (await appleTvTrailerSources(page, season, true, fallback)).map(x => ({ ...x, url: x.hlsUrl, format: "hls" }));
   } else if (service === "NETFLIX" && page) {
