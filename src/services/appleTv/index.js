@@ -26,8 +26,9 @@ function extractAppleTvTrailers($, unique) {
           title: item.title,
           season: Number(item.seasonNumber || item.media?.seasonNumber) || undefined,
           hlsUrl: item.playables?.[0]?.assets?.hlsUrl,
+          clipPage: item.segue?.url,
         }))
-        .filter((item) => item.hlsUrl);
+        .filter((item) => item.hlsUrl || item.clipPage);
 
       if (trailers?.length) {
         return trailers;
@@ -71,6 +72,31 @@ function extractAppleTvTrailers($, unique) {
   }
 
   return [];
+}
+
+async function resolveClipManifest(clipPage) {
+  if (!clipPage) return undefined;
+  const url = new URL(clipPage);
+  if (url.origin !== "https://tv.apple.com" || !/^\/[a-z]{2}\/clip\//.test(url.pathname)) return undefined;
+  const id = url.pathname.split("/").filter(Boolean).pop();
+  const { data } = await axios.get(url.href, { timeout: 10_000, maxRedirects: 0 });
+  const $ = loadCheerio(data);
+  const serialized = JSON.parse($("script#serialized-server-data").text());
+  const clip = serialized.data?.find((entry) => entry.intent?.id === id)?.data?.clip;
+  return clip?.playAction?.contentDescriptor?.items?.find((item) =>
+    item.playable?.assets?.hlsUrl)?.playable.assets.hlsUrl;
+}
+
+export async function appleTvTrailerSources(trailerPage, season) {
+  const unique = new URL(trailerPage).pathname.split("/").filter(Boolean).pop();
+  const { data } = await axios.get(trailerPage, { timeout: 10_000 });
+  const candidates = extractAppleTvTrailers(loadCheerio(data), unique).filter(({ title, season: tagged }) =>
+    season == null || (tagged == null ? matchesSeason(title, season) : tagged === season));
+  const sources = await Promise.allSettled(candidates.map(async ({ title, hlsUrl, clipPage }) => ({
+    title,
+    hlsUrl: hlsUrl || await resolveClipManifest(clipPage),
+  })));
+  return sources.flatMap((source) => source.status === "fulfilled" && source.value.hlsUrl ? [source.value] : []);
 }
 
 export default async function appleTv({
@@ -145,16 +171,7 @@ export default async function appleTv({
       await onTrailerFound(trailerPage);
     }
 
-    const url = new URL(trailerPage);
-    const unique = url.pathname
-      .split("/")
-      .filter((p) => p)
-      .pop();
-
-    const { data: appleTvPage } = await axios.get(trailerPage);
-    const $ = loadCheerio(appleTvPage);
-    const trailers = extractAppleTvTrailers($, unique).filter(({ title, season: tagged }) =>
-      season == null || tagged === season || matchesSeason(title, season));
+    const trailers = await appleTvTrailerSources(trailerPage, season);
 
     if (!trailers.length) {
       log({
