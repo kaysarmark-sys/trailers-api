@@ -7,6 +7,10 @@ const site = "https://www.imdb.com";
 const client = axios.create({ timeout: 3_500, maxRedirects: 0, headers: { "User-Agent": "Mozilla/5.0" } });
 const titleIdPattern = /^tt\d+$/;
 const clipIdPattern = /^vi\d+$/;
+// IMDb's gallery labels this a Trailer, while its embed only supplies the season title.
+const verifiedGalleryTrailers = [
+  { titleId: "tt0096697", id: "vi3503606041", label: "Season 35 Trailer" },
+];
 const normalized = value => (value ?? "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 const titleTypes = season => season == null ? ["movie", "tvMovie", "short", "tvSpecial"] : ["tvSeries", "tvMiniSeries"];
 const value = field => typeof field === "string" ? field : field?.value;
@@ -87,7 +91,10 @@ export async function imdbPreview({ trailerPage, name, year, season, fallback = 
   const url = trailerPage ? new URL(trailerPage) : null;
   const direct = url && imdbVideoId(url);
   if (direct) {
-    const clip = await resolveClip({ id: direct, labels: [], nodes: [] }, null, season, fallback);
+    const verified = verifiedGalleryTrailers.find(clip => clip.id === direct);
+    if (verified && season == null) return [];
+    const clip = await resolveClip({ id: direct, labels: verified ? [verified.label] : [], nodes: [] },
+      verified?.titleId, season, fallback);
     return clip ? [clip] : [];
   }
   const suppliedId = url?.pathname.match(/^\/title\/(tt\d+)(?:\/videogallery)?\/?$/)?.[1];
@@ -108,6 +115,9 @@ export async function imdbPreview({ trailerPage, name, year, season, fallback = 
     candidates.set(id, candidate);
   }
   for (const clip of title?.v ?? []) add(clip.id, clip.l);
+  for (const clip of verifiedGalleryTrailers) {
+    if (clip.titleId === titleId) add(clip.id, clip.label);
+  }
   for (const category of gallery.value?.contentData?.categories ?? []) {
     for (const { video } of category.section?.items ?? []) {
       if (video && !isEpisode(video)) add(video.id, value(video.name), video);
