@@ -6,6 +6,7 @@ import { matchesSeason } from "../season.js";
 import { log } from "../../utils/log.js";
 import ffmpeg from "../../utils/ffmpeg.js";
 import { canonicalImdbVideoPage, imdbSyndicationPage, imdbVideoId } from "./pages.js";
+import { discoverPublishedTrailer, readPublishedTrailer } from "./syndication.js";
 
 const imdbClient = axios.create({
   timeout: 8_000,
@@ -15,40 +16,26 @@ const imdbClient = axios.create({
   },
 });
 
-async function findSeriesPage(name, year) {
-  if (!name || !year) return null;
-  const query = encodeURIComponent(name.normalize("NFC").toLowerCase());
+async function matchingTitles(name, season) {
+  if (!name) return [];
+  const normalized = name.normalize("NFKC").trim().toLowerCase();
+  const query = encodeURIComponent(normalized);
   const { data } = await imdbClient.get(`https://v3.sg.media-imdb.com/suggestion/x/${query}.json`);
-  const shows = (data?.d ?? []).filter((item) => /^tt\d+$/.test(item.id) &&
-    item.l?.normalize("NFC").toLowerCase() === name.normalize("NFC").toLowerCase() &&
-    item.y === Number(year) && ["tvSeries", "tvMiniSeries"].includes(item.qid));
-  return shows.length === 1 ? `https://www.imdb.com/title/${shows[0].id}/videogallery/` : null;
+  const type = season == null ? ["movie", "tvMovie"] : ["tvSeries", "tvMiniSeries"];
+  return (data?.d ?? []).filter((item) => /^tt\d+$/.test(item.id) &&
+    item.l?.normalize("NFKC").trim().toLowerCase() === normalized && type.includes(item.qid));
 }
 
-export default async function imdb({
-  name,
-  year,
-  outPath,
-  trailerPage,
-  onTrailerFound,
-  lang,
-  fullAudioTracks,
-  season,
-}) {
-  log({
-    type: "INFO",
-    message: `IMDb | Starting...`,
-  });
-
-  if (!trailerPage && season != null) trailerPage = await findSeriesPage(name, year);
-  if (!trailerPage) {
-    log({
-      type: "ERROR",
-      message: `IMDb | Trailer not found.`,
-    });
-
-    return false;
+export default async function imdb({ name, year, outPath, trailerPage, onTrailerFound, season }) {
+  log({ type: "INFO", message: "IMDb | Starting..." });
+  const titleName = name?.replace(/\s*\(\d{4}\)$/, "").trim();
+  let titles;
+  if (!trailerPage && titleName && year) {
+    titles = await matchingTitles(titleName, season);
+    const matches = titles.filter((item) => item.y === Number(year));
+    if (matches.length === 1) trailerPage = `https://www.imdb.com/title/${matches[0].id}/videogallery/`;
   }
+  if (!trailerPage) return false;
 
   const directPage = canonicalImdbVideoPage(trailerPage, season);
   await onTrailerFound?.(directPage ?? trailerPage);
@@ -57,67 +44,61 @@ export default async function imdb({
     return trailer ? [{ ...trailer, subtitles: [] }] : false;
   }
 
-  const $ = await fetchImdbPage(trailerPage);
-  const nextData = $("script#__NEXT_DATA__").text();
-  const json = nextData ? JSON.parse(nextData) : null;
-  const videos = json?.props?.pageProps?.contentData?.categories
-    ?.find((c) => c.id === "videos")
-    ?.section?.items?.map((i) => i.video)
-    ?.filter((v) => /^vi\d+$/.test(v?.id ?? "") && v.contentType?.id?.includes("trailer"));
-
-  if (!videos || !videos.length) {
-    log({
-      type: "ERROR",
-      message: `IMDb | Trailer not found.`,
-    });
-
+  let nativeError;
+  let videos = [];
+  const downloaded = [];
+  try {
+    const $ = await fetchImdbPage(trailerPage);
+    const nextData = $("script#__NEXT_DATA__").text();
+    const json = nextData ? JSON.parse(nextData) : null;
+    videos = (json?.props?.pageProps?.contentData?.categories
+      ?.find((category) => category.id === "videos")?.section?.items ?? [])
+      .map((item) => item.video)
+      .filter((clip) => /^vi\d+$/.test(clip?.id ?? "") && /trailer|teaser/i.test(clip?.contentType?.id ?? ""));
+    const ranked = season == null ? videos : [...videos].sort((a, b) =>
+      Number(matchesSeason(b.name?.value ?? b.name, season)) - Number(matchesSeason(a.name?.value ?? a.name, season))
+    ).slice(0, 12);
+    for (const [i, clip] of ranked.entries()) {
+      try {
+        const trailer = await downloadVideoPage({
+          url: `https://www.imdb.com/video/${clip.id}/`,
+          outPath: path.join(outPath, `trailer-${i + 1}.mp4`), i, season,
+        });
+        if (trailer) downloaded.push({ ...trailer, subtitles: [] });
+      } catch (error) {
+        nativeError = error;
+      }
+    }
+  } catch (error) {
+    nativeError = error;
+  }
+  if (downloaded.length) return downloaded;
+  if (!titleName || !year) {
+    if (nativeError) throw nativeError;
     return false;
   }
 
-  const ranked = season == null ? videos : [...videos].sort((a, b) =>
-    Number(matchesSeason(b.name?.value ?? b.name, season)) - Number(matchesSeason(a.name?.value ?? a.name, season))
-  ).slice(0, 12);
-  const videoUrls = ranked.map((v) => `https://www.imdb.com/video/${v.id}/`);
+  const titleId = new URL(trailerPage).pathname.match(/^\/title\/(tt\d+)\/(?:videogallery\/?)?$/)?.[1];
+  if (!titleId) return false;
+  const nativeIds = new Set(videos.map((clip) => clip.id));
+  titles ??= await matchingTitles(titleName, season).catch(() => []);
+  const uniqueTitle = titles.length === 1 && titles[0].id === titleId && titles[0].y === Number(year);
+  if (!uniqueTitle && nativeIds.size === 0) return false;
+  const syndicated = await discoverPublishedTrailer({
+    name: titleName, season,
+    accepts: (clip) => nativeIds.has(clip.id) || (uniqueTitle && (season != null ||
+      (Number.isFinite(clip.year) && Math.abs(clip.year - Number(year)) <= 1))),
+  });
+  if (!syndicated) return false;
 
-  const downloadedVideos = [];
-
-  for (let i = 0; i < videoUrls.length; i++) {
-    log({
-      type: "INFO",
-      message: `IMDb | Downloading video ${i + 1} of ${videoUrls.length}...`,
-    });
-    const videoUrl = videoUrls[i];
-    const resultVideoPath = path.join(outPath, `trailer-${i + 1}.mp4`);
-
-    const downloaded = await downloadVideoPage({
-      url: videoUrl,
-      outPath: resultVideoPath,
-      i,
-      season,
-    });
-
-    if (!downloaded) continue;
-
-    downloadedVideos.push({
-      title: downloaded.title,
-      path: downloaded.path,
-      subtitles: [],
-    });
-  }
-
-  if (!downloadedVideos.length) {
-    log({
-      type: "ERROR",
-      message: `IMDb | No videos found.`,
-    });
-
-    return false;
-  }
-
-  return downloadedVideos;
+  const trailer = await downloadVideoPage({
+    url: `https://www.imdb.com/video/${syndicated.id}/`,
+    outPath: path.join(outPath, "trailer-1.mp4"), i: 0, season, verifiedCopy: syndicated,
+  });
+  return trailer ? [{ ...trailer, subtitles: [] }] : false;
 }
 
-async function downloadVideoPage({ url, outPath, i, season }) {
+async function downloadVideoPage({ url, outPath, i, season, verifiedCopy }) {
   let pageError;
   let video;
   try {
@@ -145,7 +126,8 @@ async function downloadVideoPage({ url, outPath, i, season }) {
   }
 
   const clip = imdbVideoId(new URL(url));
-  const syndicated = await imdbPublishedVideo(clip);
+  const partnerPage = imdbSyndicationPage(clip);
+  const syndicated = verifiedCopy ?? (partnerPage ? await readPublishedTrailer(partnerPage, clip) : null);
   if (!syndicated) {
     if (pageError) throw pageError;
     return false;
@@ -155,8 +137,7 @@ async function downloadVideoPage({ url, outPath, i, season }) {
   await new Promise((resolve, reject) => {
     ffmpeg(syndicated.url, { timeout: 75 })
       .inputOptions(["-rw_timeout", "12000000"])
-      .outputOptions(["-map", "0:v:0", "-map", "0:a:0", "-c", "copy", "-metadata:s:a:0", "language=eng",
-        "-t", "180", "-movflags", "+faststart"])
+      .outputOptions(["-map", "0:v:0", "-map", "0:a:0", "-c", "copy", "-t", "180", "-movflags", "+faststart"])
       .on("end", resolve)
       .on("error", reject)
       .save(outPath);
@@ -170,26 +151,4 @@ async function fetchImdbPage(url) {
     throw new Error(`IMDb did not return video metadata (HTTP ${status})`);
   }
   return loadCheerio(data);
-}
-
-async function imdbPublishedVideo(clip) {
-  const partnerPage = imdbSyndicationPage(clip);
-  if (!partnerPage) return null;
-  const { data } = await imdbClient.get(partnerPage, { maxRedirects: 0 });
-  const $ = loadCheerio(data);
-  const canonical = $('link[rel="canonical"]').attr("href");
-  if (!canonical || imdbVideoId(new URL(canonical)) !== clip) return null;
-
-  const metadata = $('script[type="application/ld+json"]').toArray().flatMap((entry) => {
-    try { return [JSON.parse($(entry).text())]; } catch { return []; }
-  });
-  const article = metadata.find((entry) => entry?.["@type"] === "NewsArticle");
-  if (article?.creator?.name?.toUpperCase() !== "IMDB" || article.creator.url !== "https://www.imdb.com/") return null;
-  const video = metadata.find((entry) => entry?.["@type"] === "VideoObject");
-  if (!video?.contentUrl || typeof video.name !== "string" || !video.name.trim()) return null;
-
-  const asset = new URL(video.contentUrl);
-  if (asset.origin !== "https://video.media.yql.yahoo.com" ||
-      !/^\/v1\/video\/sapi\/hlsstreams\/[\da-f-]+\.m3u8$/i.test(asset.pathname)) return null;
-  return { title: video.name, url: asset.href };
 }

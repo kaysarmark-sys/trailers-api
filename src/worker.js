@@ -192,7 +192,7 @@ async function getVideoLangs(videoPath) {
         const audios = data.streams.filter(
           (stream) => stream.codec_type === "audio"
         );
-        resolve(audios.map((stream) => stream.tags?.language).filter((l) => l));
+        resolve(audios.map((stream) => stream.tags?.language || "und"));
       }
     });
   });

@@ -276,7 +276,7 @@ app.post("/process", route(async (req, res) => {
  *                     type: string
  */
 app.post("/process/by-trailer-page", route(async (req, res) => {
-  let { trailerPage, lang, callbackUrl, fullAudioTracks, season } = req.body ?? {};
+  let { trailerPage, lang, callbackUrl, fullAudioTracks, season, name, year } = req.body ?? {};
 
   if (!lang) {
     lang = "en-US";
@@ -304,6 +304,9 @@ app.post("/process/by-trailer-page", route(async (req, res) => {
     });
   }
 
+  const imdbTitle = service.name === "IMDB" && typeof name === "string" && name.trim() && name.length <= 250 &&
+    Number.isInteger(year) && year >= 1888 && year <= 2100;
+
   const appleId = service.name === "APPLE_TV" ? url.pathname.split("/").filter(Boolean).at(-1) : null;
   const appleCatalogId = appleId?.match(/^umc\.cmc\.[a-z0-9]{22,25}$/)?.[0];
   const page = (service.name === "IMDB" ? canonicalImdbVideoPage(url.href, season) : null) ?? url.href;
@@ -319,7 +322,8 @@ app.post("/process/by-trailer-page", route(async (req, res) => {
         season == null ? isNull(processSchema.season) : eq(processSchema.season, season),
         eq(processSchema.lang, lang), eq(processSchema.fullAudioTracks, 0), isNull(processSchema.callbackUrl),
         sql`(${processSchema.status} = ${PROCESS_STATUS.DONE} OR
-             ${processSchema.updatedAt} > now() - interval '6 hours')`,
+             (${imdbTitle ? sql`${processSchema.name} = ${name.trim()} AND ${processSchema.year} = ${year}` : sql`true`}
+             AND ${processSchema.updatedAt} > now() - ${imdbTitle ? sql`interval '15 minutes'` : sql`interval '6 hours'`}))`,
       )).orderBy(sql`(${processSchema.status} = ${PROCESS_STATUS.DONE}) DESC`, desc(processSchema.updatedAt)).limit(1);
       if (existing) return [existing, false];
     }
@@ -332,6 +336,8 @@ app.post("/process/by-trailer-page", route(async (req, res) => {
       callbackUrl,
       lang,
       trailerPage: page,
+      name: imdbTitle ? name.trim() : null,
+      year: imdbTitle ? year : null,
       season,
       fullAudioTracks: fullAudioTracks ? 1 : 0,
       updatedAt: new Date(),
