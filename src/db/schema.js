@@ -14,6 +14,7 @@ export const processSchema = pgTable('process', {
     lang: text('lang'),
     fullAudioTracks: integer('full_audio_tracks').notNull().default(0),
     trailerPage: text('trailer_page'),
+    season: integer('season'),
     callbackUrl: text('callback_url'),
     callbackError: text('callback_error'),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),

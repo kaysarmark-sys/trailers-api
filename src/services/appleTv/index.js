@@ -5,6 +5,7 @@ import google from "../../google.js";
 import { load as loadCheerio } from "cheerio";
 import downloadHls from "../../utils/download-hls.js";
 import axios from "axios";
+import { matchesSeason } from "../season.js";
 
 function extractAppleTvTrailers($, unique) {
   const serializedDataStr = $("script#serialized-server-data").text();
@@ -23,6 +24,7 @@ function extractAppleTvTrailers($, unique) {
         ?.find((shelf) => shelf?.id?.startsWith("uts.col.Trailers"))
         ?.items?.map((item) => ({
           title: item.title,
+          season: Number(item.seasonNumber || item.media?.seasonNumber) || undefined,
           hlsUrl: item.playables?.[0]?.assets?.hlsUrl,
         }))
         .filter((item) => item.hlsUrl);
@@ -46,6 +48,7 @@ function extractAppleTvTrailers($, unique) {
         ?.find((shelf) => shelf.id.startsWith("uts.col.Trailers"))
         ?.items?.map((item) => ({
           title: item.title,
+          season: Number(item.seasonNumber || item.media?.seasonNumber) || undefined,
           hlsUrl: item.playables?.[0]?.assets?.hlsUrl,
         }))
         .filter((item) => item.hlsUrl);
@@ -78,6 +81,7 @@ export default async function appleTv({
   onTrailerFound,
   lang,
   fullAudioTracks,
+  season,
 }) {
   log({
     type: "INFO",
@@ -149,7 +153,8 @@ export default async function appleTv({
 
     const { data: appleTvPage } = await axios.get(trailerPage);
     const $ = loadCheerio(appleTvPage);
-    const trailers = extractAppleTvTrailers($, unique);
+    const trailers = extractAppleTvTrailers($, unique).filter(({ title, season: tagged }) =>
+      season == null || tagged === season || matchesSeason(title, season));
 
     if (!trailers.length) {
       log({

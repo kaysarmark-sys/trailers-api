@@ -2,6 +2,7 @@ import axios from "axios";
 import { load as loadCheerio } from "cheerio";
 import path from "node:path";
 import downloadFile from "../../utils/download-file.js";
+import { matchesSeason } from "../season.js";
 import { log } from "../../utils/log.js";
 
 const imdbClient = axios.create({
@@ -19,6 +20,7 @@ export default async function imdb({
   onTrailerFound,
   lang,
   fullAudioTracks,
+  season,
 }) {
   log({
     type: "INFO",
@@ -41,11 +43,11 @@ export default async function imdb({
   const text = await imdbClient.get(trailerPage);
   const $ = loadCheerio(text.data);
   const nextData = $("script#__NEXT_DATA__").text();
-  const json = JSON.parse(nextData);
+  const json = nextData ? JSON.parse(nextData) : null;
   const videos = json?.props?.pageProps?.contentData?.categories
     ?.find((c) => c.id === "videos")
     ?.section?.items.map((i) => i.video)
-    ?.filter((v) => v.contentType.id.includes("trailer"));
+    ?.filter((v) => v?.contentType?.id?.includes("trailer"));
 
   if (!videos || !videos.length) {
     log({
@@ -72,6 +74,7 @@ export default async function imdb({
       url: videoUrl,
       outPath: resultVideoPath,
       i,
+      season,
     });
 
     if (!downloaded) continue;
@@ -95,7 +98,7 @@ export default async function imdb({
   return downloadedVideos;
 }
 
-async function downloadVideoPage({ url, outPath, i }) {
+async function downloadVideoPage({ url, outPath, i, season }) {
   const text = await imdbClient.get(url);
   const $ = loadCheerio(text.data);
   const nextData = $("script#__NEXT_DATA__").text();
@@ -104,6 +107,7 @@ async function downloadVideoPage({ url, outPath, i }) {
 
   if (!video) return false;
   const title = video.name?.value;
+  if (season != null && !matchesSeason(title, season) && !matchesSeason(video.description?.value, season)) return false;
 
   const playbackURLs = video?.playbackURLs
     .filter((url) => url.videoMimeType !== "M3U8")

@@ -10,7 +10,7 @@ import specs from "./swagger.js";
 import db, { ensureDatabase } from "./db/index.js";
 import { processSchema, trailersSchema } from "./db/schema.js";
 import { enqueueProcess } from "./queue.js";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
 
 const app = express();
 app.use(express.json({ limit: "16kb" }));
@@ -206,6 +206,10 @@ app.post("/process", route(async (req, res) => {
  *                 description: The trailer page
  *                 example: https://www.netflix.com/title/81223025
  *                 required: true
+ *               season:
+ *                 type: integer
+ *                 minimum: 1
+ *                 description: Require a trailer explicitly matching this season (Apple TV or IMDb).
  *               lang:
  *                 type: string
  *                 description: The language of the trailer
@@ -220,6 +224,8 @@ app.post("/process", route(async (req, res) => {
  *                 example: http://example.com
  *                 required: false
  *     responses:
+ *       200:
+ *         description: An existing process was reused.
  *       201:
  *         description: The process was added to the queue
  *         content:
@@ -253,7 +259,7 @@ app.post("/process", route(async (req, res) => {
  *                     type: string
  */
 app.post("/process/by-trailer-page", route(async (req, res) => {
-  let { trailerPage, lang, callbackUrl, fullAudioTracks } = req.body ?? {};
+  let { trailerPage, lang, callbackUrl, fullAudioTracks, season } = req.body ?? {};
 
   if (!lang) {
     lang = "en-US";
@@ -265,7 +271,8 @@ app.post("/process/by-trailer-page", route(async (req, res) => {
   } catch {
     return res.status(400).json({ message: "Invalid trailer page URL" });
   }
-  if (url.protocol !== "https:" || url.username || url.password || url.port || !validCallback(callbackUrl)) {
+  if (url.protocol !== "https:" || url.username || url.password || url.port || !validCallback(callbackUrl) ||
+      (season != null && (!Number.isInteger(season) || season < 1 || season > 999))) {
     return res.status(400).json({ message: "Invalid trailer page or callback URL" });
   }
 
@@ -280,27 +287,46 @@ app.post("/process/by-trailer-page", route(async (req, res) => {
     });
   }
 
-  const processes = await db
-    .insert(processSchema)
-    .values({
+  if (season != null && !["APPLE_TV", "IMDB"].includes(service.name)) {
+    return res.status(400).json({ message: "Season-specific trailers are supported for Apple TV and IMDb." });
+  }
+  const appleId = service.name === "APPLE_TV" ? url.pathname.split("/").filter(Boolean).at(-1) : null;
+  const appleCatalogId = appleId?.match(/^umc\.cmc\.[a-z0-9]{22,25}$/)?.[0];
+  const page = url.href;
+  const [process, created] = await db.transaction(async (tx) => {
+    if (!callbackUrl && !fullAudioTracks) {
+      const key = JSON.stringify([service.name, appleCatalogId ?? page, season ?? null, lang]);
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+      const identity = appleCatalogId
+        ? sql`split_part(split_part(${processSchema.trailerPage}, '?', 1), '#', 1) LIKE ${"%/" + appleCatalogId}`
+        : eq(processSchema.trailerPage, page);
+      const [existing] = await tx.select().from(processSchema).where(and(
+        eq(processSchema.serviceName, service.name), identity,
+        season == null ? isNull(processSchema.season) : eq(processSchema.season, season),
+        eq(processSchema.lang, lang), eq(processSchema.fullAudioTracks, 0), isNull(processSchema.callbackUrl),
+        sql`(${processSchema.status} = ${PROCESS_STATUS.DONE} OR
+             ${processSchema.updatedAt} > now() - interval '6 hours')`,
+      )).orderBy(sql`(${processSchema.status} = ${PROCESS_STATUS.DONE}) DESC`, desc(processSchema.updatedAt)).limit(1);
+      if (existing) return [existing, false];
+    }
+
+    const [job] = await tx.insert(processSchema).values({
       status: PROCESS_STATUS.PENDING,
       serviceName: service.name,
       statusDetails: "Process was created and is in queue",
       services: service.name,
       callbackUrl,
       lang,
-      name: null,
-      year: null,
-      isCompleted: 0,
-      trailerPage,
+      trailerPage: page,
+      season,
       fullAudioTracks: fullAudioTracks ? 1 : 0,
-      createdAt: new Date(),
       updatedAt: new Date(),
-    })
-    .returning();
-  const process = processes[0];
+    }).returning();
+    return [job, true];
+  });
 
-  return submitProcess(res, process);
+  if (created) return submitProcess(res, process);
+  return res.status(200).json({ processId: process.id });
 }));
 
 /**

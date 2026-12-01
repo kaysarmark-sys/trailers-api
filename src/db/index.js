@@ -33,6 +33,7 @@ export function ensureDatabase() {
         id text PRIMARY KEY, language text NOT NULL, trailer_id text NOT NULL REFERENCES trailers(id) ON DELETE CASCADE,
         url text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL
       )`;
+    await tx`ALTER TABLE process ADD COLUMN IF NOT EXISTS season integer`;
     await tx`CREATE INDEX IF NOT EXISTS process_queue_idx ON process (updated_at) WHERE is_completed = 0`;
     await tx`CREATE INDEX IF NOT EXISTS trailers_process_idx ON trailers (process_id)`;
     await tx`CREATE INDEX IF NOT EXISTS subtitles_trailer_idx ON subtitles (trailer_id)`;

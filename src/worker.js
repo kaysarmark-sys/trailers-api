@@ -20,6 +20,7 @@ export default async function worker({
   trailerPage,
   lang,
   fullAudioTracks,
+  season,
 }) {
   const outPath = await fs.promises.mkdtemp(path.join(tmpdir(), "trailers-"));
   try {
@@ -57,6 +58,7 @@ export default async function worker({
             trailerPage,
             lang,
             fullAudioTracks,
+            season,
             onTrailerFound: async (foundTrailerPage) => {
               await processLog({
                 id: processId,
