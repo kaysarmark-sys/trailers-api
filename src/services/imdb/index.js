@@ -17,6 +17,11 @@ const imdbClient = axios.create({
   },
 });
 
+function linkedSeason(video) {
+  const value = Number(video?.primaryTitle?.series?.displayableEpisodeNumber?.displayableSeason?.season);
+  return Number.isInteger(value) && value > 0 ? value : null;
+}
+
 async function matchingTitles(name, season) {
   if (!name) return [];
   const normalized = name.normalize("NFKC").trim().toLowerCase();
@@ -58,14 +63,15 @@ export default async function imdb({ name, year, outPath, trailerPage, onTrailer
       .filter((clip) => /^vi\d+$/.test(clip?.id ?? "") && (direct
         ? promotionalLabel(`${clip.contentType?.id ?? ""} ${clip.name?.value ?? clip.name ?? ""}`.replaceAll("_", " "))
         : /trailer|teaser/i.test(clip.contentType?.id ?? "")));
-    const ranked = season == null ? videos : [...videos].sort((a, b) =>
-      Number(matchesSeason(b.name?.value ?? b.name, season)) - Number(matchesSeason(a.name?.value ?? a.name, season))
-    ).slice(0, 12);
+    const seasonScore = (clip) => linkedSeason(clip) === season ? 2 : Number(matchesSeason(clip.name?.value ?? clip.name, season));
+    const ranked = season == null ? videos : videos.filter(clip => !direct || linkedSeason(clip) == null || linkedSeason(clip) === season)
+      .sort((a, b) => seasonScore(b) - seasonScore(a)).slice(0, 12);
     for (const [i, clip] of (direct ? ranked.slice(0, 4) : ranked).entries()) {
       try {
         const trailer = await downloadVideoPage({
           url: `https://www.imdb.com/video/${clip.id}/`,
           outPath: direct ? null : path.join(outPath, `trailer-${i + 1}.mp4`), i, season, direct,
+          candidateSeason: linkedSeason(clip),
         });
         if (trailer) downloaded.push({ ...trailer, subtitles: [] });
         if (direct && downloaded.length === 2) break;
@@ -102,7 +108,7 @@ export default async function imdb({ name, year, outPath, trailerPage, onTrailer
   return trailer ? [{ ...trailer, subtitles: [] }] : false;
 }
 
-async function downloadVideoPage({ url, outPath, i, season, verifiedCopy, direct = false }) {
+async function downloadVideoPage({ url, outPath, i, season, verifiedCopy, direct = false, candidateSeason }) {
   let pageError;
   let video;
   try {
@@ -115,8 +121,9 @@ async function downloadVideoPage({ url, outPath, i, season, verifiedCopy, direct
   }
 
   const title = video?.name?.value;
+  const taggedSeason = linkedSeason(video) ?? candidateSeason;
   if (video && season != null && (direct
-    ? !matchesPreviewSeason(`${title ?? ""} ${video.description?.value ?? ""}`, season)
+    ? (taggedSeason != null ? taggedSeason !== season : !matchesPreviewSeason(`${title ?? ""} ${video.description?.value ?? ""}`, season))
     : !matchesSeason(title, season) && !matchesSeason(video.description?.value, season))) return false;
   const sources = (video?.playbackURLs ?? []).filter((source) =>
     (direct || source.videoMimeType !== "M3U8") && /^https:\/\//i.test(source.url ?? ""));

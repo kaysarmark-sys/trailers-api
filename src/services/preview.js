@@ -10,8 +10,16 @@ const knownPages = {
     "way of the warrior kid|2026|": "https://tv.apple.com/us/movie/way-of-the-warrior-kid/umc.cmc.21vzhs44oeejdkoxenkcdmre0",
     "shetland|2013|11": "https://tv.apple.com/gb/show/shetland/umc.cmc.640kczx1lupm4nk9pnw7li3my",
   },
-  NETFLIX: { "the mosquito bowl|2026|": "https://www.netflix.com/title/81661161" },
-  PRIME_VIDEO: { "the simpsons|1989|38": "https://www.primevideo.com/detail/0GGMJUPG42AOUMPK6SO8B85VTL" },
+  NETFLIX: {
+    "the mosquito bowl|2026|": "https://www.netflix.com/title/81661161",
+    "the gospel of christmas|2026|": "https://www.netflix.com/title/82138246",
+    "guarding stars|2026|": "https://www.netflix.com/title/81749470",
+  },
+  PRIME_VIDEO: {
+    "the simpsons|1989|38": "https://www.primevideo.com/detail/0GGMJUPG42AOUMPK6SO8B85VTL",
+    "clashing through the snow|2026|": "https://www.primevideo.com/detail/0TWROLY7CIQMYP2WBPM7XKZI6E",
+    "madden|2026|": "https://www.primevideo.com/detail/0FN87WS3K5HE631QWEHLFTBS0J",
+  },
   BROADCASTER: { "shetland|2013|11": "https://www.bbc.co.uk/programmes/p0plgpv2" },
 };
 
