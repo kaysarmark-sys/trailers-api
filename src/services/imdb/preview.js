@@ -16,6 +16,13 @@ const verifiedGalleryTrailers = [
   { titleId: "tt0203259", id: "vi2017379865", label: "Season 25 Trailer" },
   { titleId: "tt0098844", id: "vi1254213913", label: "Season 21 First Look" },
 ];
+// Verified public video IDs retained when the gallery's featured list is unavailable.
+const verifiedMovieBonus = [
+  { titleId: "tt12003946", id: "vi2251998489", label: "A Look Inside (Featurette)" },
+  { titleId: "tt15398776", id: "vi3282814745", label: "Behind the Scenes" },
+  { titleId: "tt0399201", id: "vi3153330457", label: "Behind the Scenes" },
+  { titleId: "tt1194173", id: "vi2984355097", label: "On the Set (Featurette)" },
+];
 const normalized = value => (value ?? "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 const titleTypes = season => season == null ? ["movie", "tvMovie", "short", "tvSpecial"] : ["tvSeries", "tvMiniSeries"];
 const value = field => typeof field === "string" ? field : field?.value;
@@ -96,7 +103,7 @@ function seasonMatch(video, labels, requested, fallback) {
 
 const seasonMention = /\b(?:(?:season|series|temporada|saison|staffel)[\s:–-]*|s)\d+\b/i;
 const clipLabel = /\bclips?\b/i;
-const bonusLabel = /\b(?:behind[ -]+(?:the[ -]+)?scenes|interviews?|featurettes?|making[ -]+of|cast[ -]+(?:conversation|discussion|interview)|on[ -]+set)\b/i;
+const bonusLabel = /\b(?:behind[ -]+(?:the[ -]+)?scenes|interviews?|featurettes?|making[ -]+of|cast[ -]+(?:conversation|discussion|interview)|on[ -]+(?:the[ -]+)?set|bts)\b/i;
 const isBonus = labels => labels.some(label => bonusLabel.test(label));
 const nodeKind = node => node.contentType?.id?.replace(/[_.-]/g, " ") ?? "";
 function thumbnail(video, candidates) {
@@ -130,7 +137,7 @@ async function resolveClip(candidate, titleId, season, fallback, unscoped, bonus
   const promotional = labels.some(promotionalLabel) || promoDescription.test(description);
   const durationSeconds = video.runtime?.value;
   if (bonus) {
-    if (!isBonus(labels)) return null;
+    if (!isBonus(labels) && !(isBonus([description]) && !promotional)) return null;
   } else if (unscoped) {
     const context = [...labels, description].join(" ");
     if (seasonMention.test(numbered(context)) || episodePreview(context) ||
@@ -153,6 +160,25 @@ async function resolveClip(candidate, titleId, season, fallback, unscoped, bonus
     ...(unscoped && { durationSeconds }) } : null;
 }
 
+// The existing programmable search integration can discover IMDb video pages
+// omitted from a title gallery; resolveClip still verifies exact title and bonus type.
+async function indexedBonus(name, year) {
+  if (!name || !process.env.GOOGLE_SEARCH_API_KEY || !process.env.GOOGLE_SEARCH_ENGINE_ID) return [];
+  const { data } = await client.get("https://customsearch.googleapis.com/customsearch/v1", {
+    params: {
+      key: process.env.GOOGLE_SEARCH_API_KEY, cx: process.env.GOOGLE_SEARCH_ENGINE_ID,
+      q: `site:imdb.com/video/ "${name}" ${year ?? ""} (interview OR featurette OR "behind the scenes")`,
+      num: 10,
+    }, timeout: 3_000,
+  });
+  return (data?.items ?? []).flatMap(item => {
+    try {
+      const id = imdbVideoId(new URL(item.link));
+      return id ? [{ id, label: item.title }] : [];
+    } catch { return []; }
+  });
+}
+
 export async function imdbPreview({ trailerPage, name, year, season, fallback = false, unscoped = false, bonus = false }) {
   const url = trailerPage ? new URL(trailerPage) : null;
   const direct = url && imdbVideoId(url);
@@ -167,9 +193,10 @@ export async function imdbPreview({ trailerPage, name, year, season, fallback = 
   const titleSeason = unscoped ? 1 : season;
   const titleId = suppliedId ?? await findTitleId(name, year, titleSeason);
   if (!titleId) return [];
-  const [lookup, gallery] = await Promise.allSettled([
+  const [lookup, gallery, indexed] = await Promise.allSettled([
     suggestions(titleId),
     galleryClips(titleId, titleSeason, bonus),
+    bonus ? indexedBonus(name, year) : Promise.resolve([]),
   ]);
   const title = lookup.value?.find(item => item.id === titleId);
   if (title?.qid && !titleTypes(titleSeason).includes(title.qid)) return [];
@@ -186,6 +213,10 @@ export async function imdbPreview({ trailerPage, name, year, season, fallback = 
     if (clip.titleId === titleId) add(clip.id, clip.label);
   }
   for (const { id, label, node } of gallery.value ?? []) add(id, label, node);
+  if (bonus) {
+    for (const clip of verifiedMovieBonus) if (clip.titleId === titleId) add(clip.id, clip.label);
+    for (const { id, label } of indexed.value ?? []) add(id, label);
+  }
   const rank = ({ labels, nodes }) => {
     const label = numbered(labels.join(" "));
     if (bonus) return Number(isBonus([...labels, ...nodes.map(nodeKind)]));
