@@ -127,7 +127,10 @@ export async function resolvePreview({ service, trailerPage, name, year, season,
   }
   return clips.filter(x => season == null || (Number.isInteger(x.season) && x.season > 0 &&
     (fallback ? x.season < season : x.season === season)))
-    .map(x => playablePreview(x.url, x.title, x.format, x.season)).filter(Boolean)
+    .flatMap(x => {
+      const clip = playablePreview(x.url, x.title, x.format, x.season);
+      return clip ? [{ ...clip, ...(x.thumbnail && { thumbnail: x.thumbnail }) }] : [];
+    })
     .sort((a, b) => (b.season ?? 0) - (a.season ?? 0) ||
       Number(/\btrailer\b/i.test(b.title)) - Number(/\btrailer\b/i.test(a.title))).slice(0, 3);
 }
