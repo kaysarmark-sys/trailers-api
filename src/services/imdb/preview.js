@@ -61,9 +61,9 @@ async function galleryPage(titleId, page) {
   return [...structured, ...cards];
 }
 
-async function galleryClips(titleId, season) {
+async function galleryClips(titleId, season, bonus = false) {
   const first = await galleryPage(titleId, 1);
-  if (season == null || new Set(first.map(clip => clip.id)).size < 50) return first;
+  if ((!bonus && season == null) || new Set(first.map(clip => clip.id)).size < 50) return first;
   const pages = await Promise.allSettled([2, 3].map(page => galleryPage(titleId, page)));
   return first.concat(pages.flatMap(result => result.value ?? []));
 }
@@ -96,8 +96,21 @@ function seasonMatch(video, labels, requested, fallback) {
 
 const seasonMention = /\b(?:(?:season|series|temporada|saison|staffel)[\s:–-]*|s)\d+\b/i;
 const clipLabel = /\bclips?\b/i;
+const bonusLabel = /\b(?:behind[ -]+(?:the[ -]+)?scenes|interviews?|featurettes?|making[ -]+of|cast[ -]+(?:conversation|discussion|interview)|on[ -]+set)\b/i;
+const isBonus = labels => labels.some(label => bonusLabel.test(label));
+const nodeKind = node => node.contentType?.id?.replace(/[_.-]/g, " ") ?? "";
+function thumbnail(video, candidates) {
+  for (const image of [video.thumbnail, video.image, ...candidates.map(node => node.thumbnail)]) {
+    try {
+      const url = new URL(image?.url ?? image?.imageUrl ?? image);
+      if (url.protocol === "https:" && !url.username && !url.password && !url.port &&
+          ["m.media-amazon.com", "ia.media-imdb.com", "s.media-imdb.com"].includes(url.hostname)) return url.href;
+    } catch {}
+  }
+  return undefined;
+}
 
-async function resolveClip(candidate, titleId, season, fallback, unscoped) {
+async function resolveClip(candidate, titleId, season, fallback, unscoped, bonus = false) {
   const path = `/video/embed/${candidate.id}/`;
   const embedded = await pageProps(site + path).catch(() => null);
   const video = embedded?.videoEmbedPlaybackData ??
@@ -111,12 +124,14 @@ async function resolveClip(candidate, titleId, season, fallback, unscoped) {
     if (!titleTypes(unscoped ? 1 : season).includes(title?.qid)) return null;
   }
   const title = value(video.name);
-  const kinds = candidate.nodes.map(node => node.contentType?.id?.replace(/[_.]/g, " "));
+  const kinds = [...candidate.nodes.map(nodeKind), nodeKind(video)];
   const labels = [title, ...candidate.labels, ...kinds].filter(Boolean);
   const description = value(video.description) ?? "";
   const promotional = labels.some(promotionalLabel) || promoDescription.test(description);
   const durationSeconds = video.runtime?.value;
-  if (unscoped) {
+  if (bonus) {
+    if (!isBonus(labels)) return null;
+  } else if (unscoped) {
     const context = [...labels, description].join(" ");
     if (seasonMention.test(numbered(context)) || episodePreview(context) ||
         !Number.isFinite(durationSeconds) || durationSeconds <= 0 || durationSeconds > 120 ||
@@ -134,17 +149,18 @@ async function resolveClip(candidate, titleId, season, fallback, unscoped) {
   });
   const preferred = sources.find(source => source.format === "hls") ?? sources.sort((a, b) => b.quality - a.quality)[0];
   return preferred ? { url: preferred.url, format: preferred.format, title, season: matched,
+    thumbnail: thumbnail(video, candidate.nodes), ...(bonus && { kind: "bonus" }),
     ...(unscoped && { durationSeconds }) } : null;
 }
 
-export async function imdbPreview({ trailerPage, name, year, season, fallback = false, unscoped = false }) {
+export async function imdbPreview({ trailerPage, name, year, season, fallback = false, unscoped = false, bonus = false }) {
   const url = trailerPage ? new URL(trailerPage) : null;
   const direct = url && imdbVideoId(url);
   if (direct) {
     const verified = verifiedGalleryTrailers.find(clip => clip.id === direct);
     if (verified && season == null) return [];
     const clip = await resolveClip({ id: direct, labels: verified ? [verified.label] : [], nodes: [] },
-      verified?.titleId, season, fallback, unscoped);
+      verified?.titleId, season, fallback, unscoped, bonus);
     return clip ? [clip] : [];
   }
   const suppliedId = url?.pathname.match(/^\/title\/(tt\d+)(?:\/videogallery)?\/?$/)?.[1];
@@ -153,7 +169,7 @@ export async function imdbPreview({ trailerPage, name, year, season, fallback = 
   if (!titleId) return [];
   const [lookup, gallery] = await Promise.allSettled([
     suggestions(titleId),
-    galleryClips(titleId, titleSeason),
+    galleryClips(titleId, titleSeason, bonus),
   ]);
   const title = lookup.value?.find(item => item.id === titleId);
   if (title?.qid && !titleTypes(titleSeason).includes(title.qid)) return [];
@@ -172,23 +188,26 @@ export async function imdbPreview({ trailerPage, name, year, season, fallback = 
   for (const { id, label, node } of gallery.value ?? []) add(id, label, node);
   const rank = ({ labels, nodes }) => {
     const label = numbered(labels.join(" "));
+    if (bonus) return Number(isBonus([...labels, ...nodes.map(nodeKind)]));
     const match = season == null ? 0 : previewSeason(label, season, { fallback }) ?? 0;
     return match * 10 + Number(promotionalLabel(label) || nodes.some(node => promotionalLabel(node.contentType?.id?.replace(/[_.]/g, " "))));
   };
   const ordered = [...candidates.values()].filter(({ labels, nodes }) => {
     if (labels.some(episodePreview) || nodes.some(isEpisode)) return false;
     const label = numbered(labels.join(" "));
+    if (bonus) return isBonus([...labels, ...nodes.map(nodeKind)]) || !promotionalLabel(label);
     if (unscoped) return !seasonMention.test(label);
     return season == null || !seasonMention.test(label) || previewSeason(label, season, { fallback }) != null;
-  }).sort((a, b) => rank(b) - rank(a)).slice(0, 12);
+  }).sort((a, b) => rank(b) - rank(a)).slice(0, bonus ? 16 : 12);
   const clips = [];
   for (let index = 0; index < ordered.length; index += 4) {
     const batch = await Promise.allSettled(ordered.slice(index, index + 4)
-      .map(clip => resolveClip(clip, titleId, season, fallback, unscoped)));
+      .map(clip => resolveClip(clip, titleId, season, fallback, unscoped, bonus)));
     clips.push(...batch.flatMap(result => result.value ? [result.value] : []));
     const nearest = fallback ? season - 1 : season;
-    if (unscoped ? clips.length : clips.some(clip => clip.season === (nearest ?? null))) break;
+    if (bonus ? clips.length >= 3 : unscoped ? clips.length : clips.some(clip => clip.season === (nearest ?? null))) break;
   }
+  if (bonus) return clips.slice(0, 6);
   return clips.sort((a, b) => (b.season ?? 0) - (a.season ?? 0) ||
     Number(/\btrailer\b/i.test(b.title)) - Number(/\btrailer\b/i.test(a.title)));
 }
