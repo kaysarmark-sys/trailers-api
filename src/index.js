@@ -50,25 +50,26 @@ app.use(["/process", "/trailers/feed"], (_req, _res, next) => Promise.resolve().
 const route = (handler) => (req, res, next) => Promise.resolve(handler(req, res)).catch(next);
 
 app.post("/trailers/preview", route(async (req, res) => {
-  const { service, trailerPage, season, name, year, fallback = false, unscoped = false } = req.body ?? {};
+  const { service, trailerPage, season, name, year, fallback = false, unscoped = false, bonus = false } = req.body ?? {};
   if (typeof service !== "string" || !isPreviewService(service) ||
       (season != null && (!Number.isInteger(season) || season < 1 || season > 999)) ||
       (name != null && (typeof name !== "string" || name.length > 250)) ||
       (year != null && (!Number.isInteger(year) || year < 1888 || year > 2100)) ||
       (trailerPage != null && typeof trailerPage !== "string") ||
       typeof fallback !== "boolean" || (fallback && !(season > 1)) ||
-      typeof unscoped !== "boolean" || (unscoped && fallback)) return res.status(400).json({ message: "Invalid preview request" });
+      typeof unscoped !== "boolean" || (unscoped && fallback) ||
+      typeof bonus !== "boolean" || (bonus && (season != null || fallback || unscoped || service !== "IMDB"))) return res.status(400).json({ message: "Invalid preview request" });
   res.set("Cache-Control", "no-store");
   if (service !== "IMDB") return res.json({ season: season ?? null, clips: [] });
   try {
     let page;
-    if (unscoped && trailerPage) {
+    if ((unscoped || bonus) && trailerPage) {
       const url = new URL(trailerPage);
       if (url.protocol === "https:" && ["www.imdb.com", "imdb.com"].includes(url.hostname) &&
           !url.username && !url.password && !url.port) page = url.href;
     }
-    const clips = unscoped
-      ? (await imdbPreview({ trailerPage: page, season, name, year, unscoped })).slice(0, 3)
+    const clips = unscoped || bonus
+      ? (await imdbPreview({ trailerPage: page, season, name, year, unscoped, bonus })).slice(0, bonus ? 6 : 3)
       : await resolvePreview({ service, trailerPage, season, name, year, fallback });
     return res.json({ season: season ?? null, clips });
   } catch (error) {
